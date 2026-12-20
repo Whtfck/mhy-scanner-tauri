@@ -13,6 +13,7 @@ pub enum GameType {
     HonkaiStarRail = 8,
     ZenlessZoneZero = 12,
     Honkai3Bilibili = 10000,
+    WutheringWaves = 152,
 }
 
 impl GameType {
@@ -26,7 +27,7 @@ impl GameType {
             GameType::ZenlessZoneZero => {
                 Some("https://api-sdk.mihoyo.com/nap_cn/combo/panda/qrcode/scan")
             }
-            GameType::Honkai3Bilibili => None,
+            GameType::Honkai3Bilibili | GameType::WutheringWaves => None,
         }
     }
     pub fn label(self) -> &'static str {
@@ -36,6 +37,7 @@ impl GameType {
             GameType::HonkaiStarRail => "星穹铁道",
             GameType::ZenlessZoneZero => "绝区零",
             GameType::Honkai3Bilibili => "BiliBili崩坏3",
+            GameType::WutheringWaves => "鸣潮",
         }
     }
 }

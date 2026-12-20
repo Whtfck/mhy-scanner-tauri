@@ -38,3 +38,33 @@ export async function runGeetest(gt: string, challenge: string): Promise<any> {
     );
   });
 }
+
+// 库街区使用极验 v4
+declare global {
+  interface Window {
+    initGeetest4: (opts: unknown, cb: (captchaObj: any) => void) => void;
+  }
+}
+
+let loaded4: Promise<void> | null = null;
+export async function runGeetest4(captchaId: string): Promise<any> {
+  if (!loaded4) {
+    loaded4 = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://static.geetest.com/v4/gt4.js";
+      s.onload = () => resolve();
+      s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+  await loaded4;
+  return new Promise((resolve) => {
+    window.initGeetest4(
+      { captchaId, product: "bind", clientType: "android" },
+      (captchaObj: any) => {
+        captchaObj.onReady(() => captchaObj.showCaptcha());
+        captchaObj.onSuccess(() => resolve(captchaObj.getValidate()));
+      },
+    );
+  });
+}

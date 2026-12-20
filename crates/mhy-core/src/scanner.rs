@@ -3,6 +3,10 @@ use crate::models::GameType;
 /// 解析游戏登录二维码文本：长度 >= 85，第 79 位起 3 字符判断游戏，最后 24 位为 ticket。
 /// 与原版 QRCodeForScreen/QRCodeForStream 的判断逻辑一致。
 pub fn parse_game_qrcode(text: &str) -> Option<(GameType, String)> {
+    // 鸣潮：G152#KURO_<uuid>，整串作为 qrCode 传给库街区接口
+    if text.contains("KURO") {
+        return Some((GameType::WutheringWaves, text.trim().to_string()));
+    }
     if text.len() < 85 {
         return None;
     }
@@ -103,6 +107,14 @@ mod tests {
         let (game, ticket) = decode_luma(&luma, w, h).expect("should decode");
         assert_eq!(game, GameType::ZenlessZoneZero);
         assert_eq!(ticket, "66cf3afb2a1c7a308832bd56");
+    }
+
+    #[test]
+    fn parse_kuro_sample() {
+        let text = "G152#KURO_6e6b23ca-397f-49ae-b943-647e4feefc81";
+        let (game, ticket) = parse_game_qrcode(text).unwrap();
+        assert_eq!(game, GameType::WutheringWaves);
+        assert_eq!(ticket, text);
     }
 
     #[test]

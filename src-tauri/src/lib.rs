@@ -1,7 +1,7 @@
 mod screen;
 mod secure;
 
-use mhy_core::{bili_sdk, config, live, log, mhy_api, models, stream};
+use mhy_core::{bili_sdk, config, kuro_api, live, log, mhy_api, models, stream};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -94,6 +94,7 @@ async fn cookie_login(state: State<'_, AppState>, cookie: String) -> Result<Acco
 #[tauri::command]
 fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
     log::log("start_screen_scan");
+    *state.last_ticket.lock().unwrap() = String::new();
     if state.screen_scanning.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -245,6 +246,7 @@ async fn start_live_scan(
         return Ok(());
     }
     log::log(&format!("start_live_scan platform={platform} room={room_id}"));
+    *state.last_ticket.lock().unwrap() = String::new();
     let client = reqwest_client();
     let (status, urls) = if platform == "douyin" {
         live::douyin_stream_url(&client, &room_id, &get_config().douyin_cookie).await
@@ -349,6 +351,69 @@ async fn confirm_bh3_bili(
 }
 
 #[tauri::command]
+async fn kuro_sms_send(phone: String, geetest: String) -> Result<(), String> {
+    log::log("kuro_sms_send");
+    let j = kuro_api::get_sms_code(&reqwest_client(), &phone, &geetest)
+        .await
+        .map_err(|e| e.to_string())?;
+    if j["success"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(format!("获取验证码失败: {}", j["msg"].as_str().unwrap_or("")))
+    }
+}
+
+#[tauri::command]
+async fn kuro_login(phone: String, code: String) -> Result<Account, String> {
+    log::log("kuro_login");
+    let client = reqwest_client();
+    let (uid, token) = kuro_api::login_by_sms(&client, &phone, &code)
+        .await
+        .map_err(|e| e.to_string())?;
+    let name = kuro_api::user_name(&client, &uid, &token)
+        .await
+        .unwrap_or_default();
+    Ok(Account {
+        uid,
+        name,
+        account_type: "鸣潮官服".into(),
+        note: String::new(),
+        access_key: token,
+        mid: String::new(),
+    })
+}
+
+/// 鸣潮确认：roleInfos -> scanLogin。返回 code：200 成功，2240 需短信
+#[tauri::command]
+async fn confirm_kuro(
+    account: Account,
+    ticket: String,
+    auto_login: bool,
+    sms_code: String,
+) -> Result<(i64, String), String> {
+    log::log(&format!("confirm_kuro qr={ticket}"));
+    let client = reqwest_client();
+    if sms_code.is_empty() {
+        let (code, msg) = kuro_api::scan_qr(&client, &ticket, &account.access_key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if code != 200 {
+            return Ok((code, msg));
+        }
+    }
+    kuro_api::confirm_qr(&client, &ticket, &account.access_key, auto_login, &sms_code)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn kuro_scan_sms(account: Account) -> Result<(), String> {
+    kuro_api::send_scan_sms(&reqwest_client(), &account.access_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn log_event(msg: String) {
     log::log(&format!("UI: {msg}"));
 }
@@ -389,7 +454,11 @@ pub fn run() {
             start_live_scan,
             confirm_bh3_bili,
             open_log,
-            log_event
+            log_event,
+            kuro_sms_send,
+            kuro_login,
+            confirm_kuro,
+            kuro_scan_sms
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

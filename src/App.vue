@@ -9,7 +9,7 @@ import {
   NGlobalStyle, NInputGroup, NModal, NPopover, NSelect, NSpace, NSwitch, NTabPane,
   NTabs, NTag, NText, darkTheme, useOsTheme, type DataTableColumns,
 } from "naive-ui";
-import { runGeetest } from "./geetest";
+import { runGeetest, runGeetest4 } from "./geetest";
 
 interface Account {
   uid: string; name: string; type: string; note: string;
@@ -47,6 +47,10 @@ const roomId = ref("");
 const biliAccount = ref("");
 const biliPwd = ref("");
 const mobile = ref("");
+const kuroMobile = ref("");
+const kuroCode = ref("");
+const kuroSmsState = ref<{ ticket: string; uid: string } | null>(null);
+const kuroSmsCode = ref("");
 const smsCode = ref("");
 const selected = ref(-1);
 const screenScanning = ref(false);
@@ -218,12 +222,66 @@ function setDefault() {
   setStatus("已设为默认账号", "success");
 }
 
+async function kuroSmsSend() {
+  try {
+    const validate = await runGeetest4("3f7e2d848ce0cb7e7d019d621e556ce2");
+    await invoke("kuro_sms_send", {
+      phone: kuroMobile.value,
+      geetest: JSON.stringify(validate),
+    });
+    setStatus("验证码已发送", "success");
+  } catch (e) {
+    setStatus(String(e), "error");
+  }
+}
+async function kuroLogin() {
+  try {
+    addAccount(await invoke<Account>("kuro_login", {
+      phone: kuroMobile.value, code: kuroCode.value,
+    }));
+  } catch (e) {
+    setStatus(String(e), "error");
+  }
+}
+
+function accountForGame(gameId: number): Account | null {
+  const types =
+    gameId === 152 ? ["鸣潮官服"]
+    : gameId === 1 ? ["官服", "崩坏3B服"]
+    : ["官服"];
+  const sel = selectedAccount.value;
+  if (sel && types.includes(sel.type)) return sel;
+  return config.value.account.find((a) => types.includes(a.type)) ?? null;
+}
+
 async function doConfirm() {
   const state = confirmState.value;
   confirmState.value = null;
-  const acc = selectedAccount.value;
-  if (!state || !acc) return;
+  if (!state) return;
+  const acc = accountForGame(state.gameId);
+  if (!acc) {
+    setStatus(`识别到${state.game}二维码，但没有对应的账号，请先添加`, "warning");
+    return;
+  }
+  logEvent(`自动匹配账号 ${acc.name}（${acc.type}）登录${state.game}`);
   try {
+    if (acc.type === "鸣潮官服" || state.gameId === 152) {
+      const [code, msg] = await invoke<[number, string]>("confirm_kuro", {
+        account: acc, ticket: state.ticket,
+        autoLogin: config.value.auto_login, smsCode: "",
+      });
+      if (code === 200) {
+        setStatus("鸣潮扫码成功!", "success");
+        if (config.value.auto_exit) window.close();
+      } else if (code === 2240) {
+        await invoke("kuro_scan_sms", { account: acc }).catch(() => {});
+        kuroSmsState.value = { ticket: state.ticket, uid: acc.uid };
+        setStatus("需要短信验证码，已发送", "warning");
+      } else {
+        setStatus(`鸣潮扫码确认失败：${msg || code}`, "error");
+      }
+      return;
+    }
     const ok = acc.type === "崩坏3B服"
       ? await invoke<boolean>("confirm_bh3_bili", { account: acc, ticket: state.ticket })
       : await invoke<boolean>("confirm_login", {
@@ -231,6 +289,25 @@ async function doConfirm() {
         });
     setStatus(ok ? "扫码成功!" : "扫码二次确认失败!", ok ? "success" : "error");
     if (ok && config.value.auto_exit) window.close();
+  } catch (e) {
+    setStatus(String(e), "error");
+  }
+}
+
+async function kuroSmsConfirm() {
+  const acc = config.value.account.find(
+    (a) => a.uid === kuroSmsState.value?.uid,
+  );
+  if (!acc || !kuroSmsState.value) return;
+  try {
+    const [code, msg] = await invoke<[number, string]>("confirm_kuro", {
+      account: acc, ticket: kuroSmsState.value.ticket,
+      autoLogin: config.value.auto_login, smsCode: kuroSmsCode.value,
+    });
+    kuroSmsState.value = null;
+    setStatus(code === 200 ? "鸣潮扫码成功!" : `确认失败：${msg || code}`,
+      code === 200 ? "success" : "error");
+    if (code === 200 && config.value.auto_exit) window.close();
   } catch (e) {
     setStatus(String(e), "error");
   }
@@ -455,6 +532,16 @@ onMounted(async () => {
               <NButton type="primary" block @click="logEvent('点击B服登录'); biliLogin()">登录</NButton>
             </NSpace>
           </NTabPane>
+          <NTabPane name="kuro" tab="鸣潮">
+            <NSpace vertical>
+              <NInputGroup>
+                <NInput v-model:value="kuroMobile" placeholder="库街区手机号" maxlength="11" />
+                <NButton @click="logEvent('点击鸣潮发送验证码'); kuroSmsSend()">发送验证码</NButton>
+              </NInputGroup>
+              <NInput v-model:value="kuroCode" placeholder="收到的验证码" />
+              <NButton type="primary" block @click="logEvent('点击鸣潮登录'); kuroLogin()">登录</NButton>
+            </NSpace>
+          </NTabPane>
           <NTabPane name="sms" tab="短信登录">
             <NSpace vertical>
               <NInputGroup>
@@ -468,6 +555,22 @@ onMounted(async () => {
             </NSpace>
           </NTabPane>
         </NTabs>
+      </NModal>
+
+      <NModal
+        :show="!!kuroSmsState"
+        preset="dialog"
+        title="鸣潮短信验证"
+        positive-text="确认登录"
+        negative-text="取消"
+        @positive-click="kuroSmsConfirm"
+        @negative-click="kuroSmsState = null"
+        @close="kuroSmsState = null"
+      >
+        <NSpace vertical>
+          <NText>库街区要求短信验证，验证码已发送到账号手机。</NText>
+          <NInput v-model:value="kuroSmsCode" placeholder="短信验证码" />
+        </NSpace>
       </NModal>
 
       <NModal
