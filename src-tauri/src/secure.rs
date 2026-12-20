@@ -45,7 +45,7 @@ fn dpapi_protect(data: &[u8]) -> Option<Vec<u8>> {
             pbData: data.as_ptr() as *mut u8,
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
-        CryptProtectData(&input, None, None, None, None, 0, &mut output).ok()?;
+        CryptProtectData(&input, windows::core::PCWSTR::null(), None, None, None, 0, &mut output).ok()?;
         let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(windows::Win32::Foundation::HLOCAL(
             output.pbData as *mut core::ffi::c_void,

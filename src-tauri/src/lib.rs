@@ -96,11 +96,11 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
     }
     let scanning = state.scanning.clone();
     std::thread::spawn(move || {
-        let mut last_ticket = String::new();
+        let last_ticket = String::new();
         while scanning.load(Ordering::SeqCst) {
             if let Some((game, ticket)) = screen::scan_screen_once() {
                 if ticket != last_ticket {
-                    last_ticket = ticket.clone();
+                    let _ = &last_ticket;
                     let _ = app.emit(
                         "qr-found",
                         serde_json::json!({
@@ -239,11 +239,11 @@ async fn start_live_scan(
     }
     let scanning = state.scanning.clone();
     std::thread::spawn(move || {
-        let mut last_ticket = String::new();
+        let last_ticket = String::new();
         let result = stream::run_ffmpeg_stream(&url, scanning.clone(), |frame, w, h| {
             if let Some((game, ticket)) = screen::decode_bgr_frame(frame, w, h) {
                 if ticket != last_ticket {
-                    last_ticket = ticket.clone();
+                    let _ = &last_ticket;
                     let _ = app.emit(
                         "qr-found",
                         serde_json::json!({
