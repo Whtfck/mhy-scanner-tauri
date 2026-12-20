@@ -75,12 +75,20 @@ jobs:
             src-tauri/target/release/bundle/
           if-no-files-found: warn
 
+      # 版本号从 tauri.conf.json 读取：以后发版只需改版本号文件，无需再改 workflow
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          "version=$v" >> $env:GITHUB_OUTPUT
+
       - name: Publish release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: MHY Scanner Tauri v0.1.0 (安全改进版)
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: MHY Scanner Tauri v${{ steps.ver.outputs.version }} (安全改进版)
           body: |
             Tauri (Rust + Vue) 重写的安全改进版，CI 自动构建。
             下载 exe 后请自备 FFmpeg（加入 PATH）再验证直播监视功能。
