@@ -1,0 +1,73 @@
+name: Windows Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/mhy-core
+            src-tauri
+
+      - name: Core tests
+        run: cargo test --manifest-path crates/mhy-core/Cargo.toml
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Frontend build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Tauri check (Windows)
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Generate icons
+        run: |
+          python scripts/make_icon.py
+          npm run tauri icon app-icon.png
+
+      - name: Tauri build (Windows)
+        run: npm run tauri build
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mhy-scanner-windows
+          path: |
+            src-tauri/target/release/mhy-scanner-tauri.exe
+            src-tauri/target/release/bundle/
+          if-no-files-found: warn
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: MHY Scanner Tauri v0.1.0 (安全改进版)
+          body: |
+            Tauri (Rust + Vue) 重写的安全改进版，CI 自动构建。
+            下载 exe 后请自备 FFmpeg（加入 PATH）再验证直播监视功能。
+          files: |
+            src-tauri/target/release/mhy-scanner-tauri.exe
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+          fail_on_unmatched_files: false
