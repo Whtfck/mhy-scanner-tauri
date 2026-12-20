@@ -1,7 +1,7 @@
 mod screen;
 mod secure;
 
-use mhy_core::{bili_sdk, config, live, mhy_api, models, stream};
+use mhy_core::{bili_sdk, config, live, log, mhy_api, models, stream};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -91,6 +91,7 @@ async fn cookie_login(state: State<'_, AppState>, cookie: String) -> Result<Acco
 /// 前端确认后调用 confirm_login。auto_login 时前端可直接确认。
 #[tauri::command]
 fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
+    log::log("start_screen_scan");
     if state.scanning.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -101,6 +102,7 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
             if let Some((game, ticket)) = screen::scan_screen_once() {
                 if ticket != last_ticket {
                     let _ = &last_ticket;
+                    log::log(&format!("二维码识别成功 game={} ticket={ticket}", game.label()));
                     let _ = app.emit(
                         "qr-found",
                         serde_json::json!({
@@ -120,6 +122,7 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
 
 #[tauri::command]
 fn stop_scan(state: State<'_, AppState>) {
+    log::log("停止监视");
     state.scanning.store(false, Ordering::SeqCst);
 }
 
@@ -223,8 +226,9 @@ async fn start_live_scan(
     if state.scanning.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
+    log::log(&format!("start_live_scan platform={platform} room={room_id}"));
     let client = reqwest_client();
-    let (status, url) = if platform == "douyin" {
+    let (status, urls) = if platform == "douyin" {
         live::douyin_stream_url(&client, &room_id, &get_config().douyin_cookie).await
     } else {
         live::bilibili_stream_url(&client, &room_id).await
@@ -233,6 +237,7 @@ async fn start_live_scan(
         state.scanning.store(false, Ordering::SeqCst);
         e.to_string()
     })?;
+    log::log(&format!("直播拉流地址获取成功 status={status:?}"));
     if status != live::LiveStatus::Normal {
         state.scanning.store(false, Ordering::SeqCst);
         return Err(format!("直播间状态异常: {status:?}"));
@@ -240,10 +245,15 @@ async fn start_live_scan(
     let scanning = state.scanning.clone();
     std::thread::spawn(move || {
         let last_ticket = String::new();
-        let result = stream::run_ffmpeg_stream(&url, scanning.clone(), |frame, w, h| {
+        let mut result = Ok((false, 0u64));
+        for (i, url) in urls.iter().enumerate() {
+            if !scanning.load(Ordering::SeqCst) { break; }
+            log::log(&format!("尝试拉流地址 {}/{}", i + 1, urls.len()));
+            result = stream::run_ffmpeg_stream(url, scanning.clone(), |frame, w, h| {
             if let Some((game, ticket)) = screen::decode_bgr_frame(frame, w, h) {
                 if ticket != last_ticket {
                     let _ = &last_ticket;
+                    log::log(&format!("二维码识别成功 game={} ticket={ticket}", game.label()));
                     let _ = app.emit(
                         "qr-found",
                         serde_json::json!({
@@ -254,8 +264,15 @@ async fn start_live_scan(
                 }
             }
             true
-        });
-        if let Ok(false) = result {
+            });
+            match &result {
+                Ok((true, _)) => break,               // 命中或用户停止
+                Ok((false, frames)) if *frames > 0 => break, // 拉到过帧后中断
+                Ok((false, _)) => log::log("该地址未拉到帧，换下一个"),
+                Err(e) => log::log(&format!("拉流错误: {e}")),
+            }
+        }
+        if let Ok((false, _)) = result {
             let _ = app.emit("live-stopped", ());
         }
         scanning.store(false, Ordering::SeqCst);
@@ -310,6 +327,22 @@ async fn confirm_bh3_bili(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn log_event(msg: String) {
+    log::log(&format!("UI: {msg}"));
+}
+
+#[tauri::command]
+fn open_log() -> Result<String, String> {
+    let path = log::log_path();
+    log::log("open_log");
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
@@ -329,7 +362,9 @@ pub fn run() {
             bili_captcha,
             sms_send_code,
             start_live_scan,
-            confirm_bh3_bili
+            confirm_bh3_bili,
+            open_log,
+            log_event
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

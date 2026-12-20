@@ -103,6 +103,10 @@ async function load() {
     startScan();
   }
 }
+function logEvent(msg: string) {
+  invoke("log_event", { msg }).catch(() => {});
+}
+
 async function save() {
   config.value.num = config.value.account.length;
   await invoke("save_config", { cfg: config.value });
@@ -265,6 +269,7 @@ onMounted(async () => {
             size="small"
             style="width: 110px"
           />
+          <NButton size="small" @click="invoke('open_log')">日志</NButton>
           <NTag v-if="scanning" type="success" round>监视中</NTag>
           <NTag v-else round>待机</NTag>
         </NSpace>
@@ -277,16 +282,16 @@ onMounted(async () => {
       <NCard title="账号" size="small" class="card">
         <template #header-extra>
           <NSpace>
-            <NButton size="small" type="primary" @click="showAdd = true; startQrLogin()">
+            <NButton size="small" type="primary" @click="logEvent('点击添加账号'); showAdd = true; startQrLogin()">
               添加账号
             </NButton>
-            <NButton size="small" :disabled="selected < 0" @click="setDefault">
+            <NButton size="small" :disabled="selected < 0" @click="logEvent('点击设为默认'); setDefault()">
               设为默认
             </NButton>
-            <NButton size="small" :disabled="selected < 0" @click="copyCookie">
+            <NButton size="small" :disabled="selected < 0" @click="logEvent('点击复制Cookie'); copyCookie()">
               复制 Cookie
             </NButton>
-            <NButton size="small" type="error" ghost :disabled="selected < 0" @click="deleteSelected">
+            <NButton size="small" type="error" ghost :disabled="selected < 0" @click="logEvent('点击删除账号'); deleteSelected()">
               删除
             </NButton>
           </NSpace>
@@ -315,7 +320,7 @@ onMounted(async () => {
           <NSpace align="center">
             <NButton
               :type="scanning && scanMode === 'screen' ? 'warning' : 'primary'"
-              @click="scanning ? stopScan() : startScan()"
+              @click="logEvent(scanning ? '点击停止屏幕监视' : '点击监视屏幕'); scanning ? stopScan() : startScan()"
             >
               {{ scanning && scanMode === "screen" ? "监视屏幕中，点击停止" : "监视屏幕" }}
             </NButton>
@@ -327,7 +332,7 @@ onMounted(async () => {
             <NInput v-model:value="roomId" placeholder="直播间链接或 ID" clearable />
             <NButton
               :type="scanning && scanMode === 'live' ? 'warning' : 'primary'"
-              @click="scanning ? stopScan() : startLive()"
+              @click="logEvent(scanning ? '点击停止直播监视' : '点击监视直播间'); scanning ? stopScan() : startLive()"
             >
               {{ scanning && scanMode === "live" ? "监视直播中，点击停止" : "监视直播间" }}
             </NButton>
@@ -421,7 +426,7 @@ onMounted(async () => {
               <img v-if="qrImage" :src="qrImage" alt="登录二维码" class="qr-img" />
               <NText v-else depth="3">正在生成二维码…</NText>
               <NText depth="3">打开米游社 APP，扫一扫登录</NText>
-              <NButton size="small" @click="startQrLogin">刷新二维码</NButton>
+              <NButton size="small" @click="logEvent('点击刷新二维码'); startQrLogin()">刷新二维码</NButton>
             </div>
           </NTabPane>
           <NTabPane name="cookie" tab="Cookie 登录">
@@ -432,7 +437,7 @@ onMounted(async () => {
                 :rows="4"
                 placeholder="在这里粘贴包含 stoken / mid / stuid 的 Cookie…"
               />
-              <NButton type="primary" block @click="cookieLogin">登录</NButton>
+              <NButton type="primary" block @click="logEvent('点击Cookie登录'); cookieLogin()">登录</NButton>
             </NSpace>
           </NTabPane>
           <NTabPane name="bili" tab="Bilibili 崩坏3">
@@ -445,14 +450,14 @@ onMounted(async () => {
                 placeholder="B站密码（RSA 加密传输）"
                 @keyup.enter="biliLogin()"
               />
-              <NButton type="primary" block @click="biliLogin()">登录</NButton>
+              <NButton type="primary" block @click="logEvent('点击B服登录'); biliLogin()">登录</NButton>
             </NSpace>
           </NTabPane>
           <NTabPane name="sms" tab="短信登录">
             <NSpace vertical>
               <NInputGroup>
                 <NInput v-model:value="mobile" placeholder="+86 手机号码" maxlength="11" />
-                <NButton @click="smsSend">发送验证码</NButton>
+                <NButton @click="logEvent('点击发送验证码'); smsSend()">发送验证码</NButton>
               </NInputGroup>
               <NInput v-model:value="smsCode" placeholder="收到的验证码" />
               <NAlert type="warning" :bordered="false">

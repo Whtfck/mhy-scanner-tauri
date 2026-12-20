@@ -32,6 +32,13 @@ async fn get_json(req: reqwest::RequestBuilder, what: &str) -> Result<Value> {
     let resp = req.send().await?;
     let status = resp.status();
     let text = resp.text().await?;
+    if serde_json::from_str::<Value>(&text).is_err() {
+        crate::log::log(&format!(
+            "{what} 非 JSON HTTP {status} len={} body={}",
+            text.len(),
+            text.chars().take(300).collect::<String>()
+        ));
+    }
     serde_json::from_str(&text).map_err(|_| {
         anyhow!(
             "{what} 返回非 JSON（HTTP {status}）：{}",
@@ -48,7 +55,7 @@ pub enum LiveStatus {
     Error,
 }
 
-pub async fn bilibili_stream_url(client: &Client, room_id: &str) -> Result<(LiveStatus, String)> {
+pub async fn bilibili_stream_url(client: &Client, room_id: &str) -> Result<(LiveStatus, Vec<String>)> {
     let room_id = parse_room_id(room_id);
     let j: Value = get_json(
         client
@@ -60,12 +67,12 @@ pub async fn bilibili_stream_url(client: &Client, room_id: &str) -> Result<(Live
     )
     .await?;
     match j["code"].as_i64() {
-        Some(60004) => return Ok((LiveStatus::Absent, String::new())),
+        Some(60004) => return Ok((LiveStatus::Absent, Vec::new())),
         Some(0) => {}
-        _ => return Ok((LiveStatus::Error, String::new())),
+        _ => return Ok((LiveStatus::Error, Vec::new())),
     }
     if j["data"]["live_status"].as_i64() != Some(1) {
-        return Ok((LiveStatus::NotLive, String::new()));
+        return Ok((LiveStatus::NotLive, Vec::new()));
     }
     let real_id = j["data"]["room_id"].as_i64().unwrap_or_default();
     let play: Value = get_json(
@@ -93,14 +100,14 @@ pub async fn bilibili_stream_url(client: &Client, room_id: &str) -> Result<(Live
     if url.is_empty() {
         return Err(anyhow!("empty bilibili stream url"));
     }
-    Ok((LiveStatus::Normal, url))
+    Ok((LiveStatus::Normal, vec![url]))
 }
 
 pub async fn douyin_stream_url(
     client: &Client,
     room_id: &str,
     cookie: &str,
-) -> Result<(LiveStatus, String)> {
+) -> Result<(LiveStatus, Vec<String>)> {
     let room_id = parse_room_id(room_id);
     let url = format!(
         "https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&browser_language=zh-CN&browser_platform=Win32&browser_name=Edge&browser_version=139.0.0.0&is_need_double_stream=false&web_rid={room_id}"
@@ -113,7 +120,12 @@ pub async fn douyin_stream_url(
     if !cookie.trim().is_empty() {
         req = req.header("Cookie", cookie.trim());
     }
-    let j: Value = get_json(req, "抖音直播间接口（可能需要填抖音 Cookie）").await?;
+    // 直播页解析优先：enter 接口对无签名请求返回空响应，页面解析更稳定
+    match douyin_stream_url_from_page(client, &room_id, cookie).await {
+        Ok(found) => return Ok(found),
+        Err(e) => crate::log::log(&format!("抖音直播页解析失败，改走 enter 接口: {e}")),
+    }
+    let j: Value = get_json(req, "抖音直播间接口").await?;
     if j["status_code"].as_i64() != Some(0) {
         return Err(anyhow!(
             "抖音接口 status_code={}，可能被风控，请在安全设置里填抖音 Cookie 后重试",
@@ -123,8 +135,8 @@ pub async fn douyin_stream_url(
     let data = &j["data"]["data"][0];
     match data["status"].as_i64() {
         Some(2) => {}
-        Some(4) => return Ok((LiveStatus::NotLive, String::new())),
-        _ => return Ok((LiveStatus::Error, String::new())),
+        Some(4) => return Ok((LiveStatus::NotLive, Vec::new())),
+        _ => return Ok((LiveStatus::Error, Vec::new())),
     }
     let stream_url = &data["stream_url"];
     let stream_data_str = if let Some(pull) = stream_url["pull_datas"].as_object() {
@@ -138,8 +150,55 @@ pub async fn douyin_stream_url(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    Ok((LiveStatus::Normal, flv))
+    Ok((LiveStatus::Normal, vec![flv]))
 }
 
 // TODO: 拉流解码。方案：FFmpeg sidecar 输出 rawvideo bgr24 管道，
 // Rust 侧按帧切分后交给 scanner 解码；或 ffmpeg-next 绑定（需 FFmpeg 开发库）。
+
+/// 兜底：直接抓直播间页面 HTML，提取 FLV 拉流地址。
+/// enter 接口被风控返回空响应时走这条路，通常不需要 Cookie。
+async fn douyin_stream_url_from_page(
+    client: &Client,
+    room_id: &str,
+    cookie: &str,
+) -> Result<(LiveStatus, Vec<String>)> {
+    let mut req = client
+        .get(format!("https://live.douyin.com/{room_id}"))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .header("Accept", "text/html,application/xhtml+xml");
+    if !cookie.trim().is_empty() {
+        req = req.header("Cookie", cookie.trim());
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let html = resp.text().await?;
+    crate::log::log(&format!(
+        "抖音直播页 room={room_id} HTTP {status} len={}",
+        html.len()
+    ));
+    let normalized = html
+        .replace("\\u0026", "&")
+        .replace("&amp;", "&")
+        .replace("\\/", "/");
+    let mut urls: Vec<String> = Vec::new();
+    for part in normalized.split("https://") {
+        if let Some(end) = part.find(|c: char| c == '"' || c == '\\' || c.is_whitespace()) {
+            let candidate = format!("https://{}", &part[..end]);
+            if candidate.contains(".flv") && !urls.contains(&candidate) {
+                urls.push(candidate);
+            }
+        }
+    }
+    crate::log::log(&format!("抖音直播页提取到 {} 个 FLV 地址", urls.len()));
+    if urls.is_empty() {
+        return Err(anyhow!(
+            "抖音直播页未找到拉流地址（可能未开播或被风控），日志见 exe 目录 mhy-scanner.log"
+        ));
+    }
+    // origin/hd 优先，其余作为备用逐个尝试
+    urls.sort_by_key(|u| {
+        if u.contains("origin") { 0 } else if u.contains("_hd") { 1 } else { 2 }
+    });
+    Ok((LiveStatus::Normal, urls))
+}
