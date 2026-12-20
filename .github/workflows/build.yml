@@ -1,12 +1,11 @@
-name: Windows Build
+name: Build
 
 on:
   push:
   workflow_dispatch:
 
-# 新推送自动取消旧的未完成构建，避免排队
 concurrency:
-  group: windows-build-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -19,22 +18,36 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: ubuntu-22.04
+            name: linux
+          - os: macos-latest
+            name: macos
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev build-essential curl wget file
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # sccache：依赖没变时直接命中编译缓存
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      # rust-cache：缓存 cargo registry 与 target，跨运行复用
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-release
+          shared-key: ${{ matrix.name }}-release
           cache-on-failure: true
           workspaces: |
             crates/mhy-core
@@ -55,33 +68,35 @@ jobs:
           npm run build
 
       - name: Generate icons
+        shell: bash
         run: |
-          python scripts/make_icon.py
+          python3 scripts/make_icon.py || python scripts/make_icon.py
           npm run tauri icon app-icon.png
 
-      # 不再单独 cargo check（debug 一遍 + release 一遍重复编译），直接 release 构建
-      - name: Tauri build (Windows)
+      - name: Tauri build
         run: npm run tauri build
 
       - name: sccache stats
-        run: sccache --show-stats
+        shell: bash
+        run: sccache --show-stats || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mhy-scanner-windows
+          name: mhy-scanner-${{ matrix.name }}
           path: |
+            src-tauri/target/release/mhy-scanner-tauri
             src-tauri/target/release/mhy-scanner-tauri.exe
             src-tauri/target/release/bundle/
           if-no-files-found: warn
 
-      # 版本号从 tauri.conf.json 读取：以后发版只需改版本号文件，无需再改 workflow
+      # 版本号从 tauri.conf.json 读取：发版只需改版本号文件，无需改 workflow
       - name: Read version
         id: ver
-        shell: pwsh
+        shell: bash
         run: |
-          $v = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
-          "version=$v" >> $env:GITHUB_OUTPUT
+          v=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Publish release
         if: github.ref == 'refs/heads/main'
@@ -90,10 +105,14 @@ jobs:
           tag_name: v${{ steps.ver.outputs.version }}
           name: MHY Scanner Tauri v${{ steps.ver.outputs.version }} (安全改进版)
           body: |
-            Tauri (Rust + Vue) 重写的安全改进版，CI 自动构建。
-            下载 exe 后请自备 FFmpeg（加入 PATH）再验证直播监视功能。
+            Tauri (Rust + Vue) 重写的安全改进版，CI 自动构建（Windows / Linux / macOS）。
+            下载后请自备 FFmpeg（加入 PATH）再验证直播监视功能。
           files: |
             src-tauri/target/release/mhy-scanner-tauri.exe
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/macos/*.app.tar.gz
           fail_on_unmatched_files: false
