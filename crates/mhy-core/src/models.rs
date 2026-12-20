@@ -76,7 +76,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             auto_exit: false,
-            auto_login: false,
+            auto_login: true,
             auto_start: false,
             account: Vec::new(),
             last_account: 0,

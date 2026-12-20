@@ -1,8 +1,14 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, h, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
+import {
+  NAlert, NButton, NCard, NCollapse, NCollapseItem, NConfigProvider,
+  NDataTable, NDivider, NForm, NFormItem, NGrid, NGridItem, NInput,
+  NGlobalStyle, NInputGroup, NModal, NPopover, NSelect, NSpace, NSwitch, NTabPane,
+  NTabs, NTag, NText, darkTheme, useOsTheme, type DataTableColumns,
+} from "naive-ui";
 import { runGeetest } from "./geetest";
 
 interface Account {
@@ -15,25 +21,80 @@ interface AppConfig {
   allow_v6qbb_dispatch: boolean; bh3_dispatch: string; douyin_cookie: string;
 }
 
+const osTheme = useOsTheme();
+const themeMode = ref<"system" | "dark" | "light">("system");
+const theme = computed(() =>
+  themeMode.value === "dark" || (themeMode.value === "system" && osTheme.value === "dark")
+    ? darkTheme
+    : null);
+const themeOptions = [
+  { label: "跟随系统", value: "system" },
+  { label: "深色", value: "dark" },
+  { label: "浅色", value: "light" },
+];
+
 const config = ref<AppConfig>({
-  auto_exit: false, auto_login: false, auto_start: false,
+  auto_exit: false, auto_login: true, auto_start: false,
   account: [], last_account: 0, num: 0,
   allow_v6qbb_dispatch: false, bh3_dispatch: "", douyin_cookie: "",
 });
 const platform = ref<"douyin" | "bilibili">("douyin");
+const platformOptions = [
+  { label: "抖音直播", value: "douyin" },
+  { label: "Bilibili 直播", value: "bilibili" },
+];
 const roomId = ref("");
 const biliAccount = ref("");
 const biliPwd = ref("");
-const showPwd = ref(false);
 const mobile = ref("");
 const smsCode = ref("");
 const selected = ref(-1);
 const scanning = ref(false);
+const scanMode = ref<"screen" | "live" | "">("");
 const showAdd = ref(false);
 const addTab = ref<"qr" | "cookie" | "bili" | "sms">("qr");
 const cookieText = ref("");
 const qrImage = ref("");
 const status = ref("");
+const statusType = ref<"info" | "success" | "warning" | "error">("info");
+const confirmState = ref<{ game: string; gameId: number; ticket: string } | null>(null);
+
+const selectedAccount = computed(() =>
+  selected.value >= 0 ? config.value.account[selected.value] : null);
+
+function setStatus(msg: string, type: typeof statusType.value = "info") {
+  status.value = msg;
+  statusType.value = type;
+}
+
+const columns: DataTableColumns<Account> = [
+  { title: "#", key: "index", width: 44, render: (_row, i) => i + 1 },
+  { title: "UID", key: "uid", width: 120 },
+  { title: "用户名", key: "name" },
+  {
+    title: "类型", key: "type", width: 110,
+    render: (row) => h(NTag, {
+      size: "small", round: true,
+      type: row.type === "崩坏3B服" ? "warning" : "success",
+    }, { default: () => row.type }),
+  },
+  {
+    title: "备注", key: "note", width: 150,
+    render: (row) => h(NInput, {
+      value: row.note, size: "small", placeholder: "备注",
+      "onUpdate:value": (v: string) => { row.note = v; },
+      onChange: () => save(),
+    }),
+  },
+];
+
+function rowProps(_row: Account, index: number) {
+  return {
+    style: "cursor: pointer;",
+    class: index === selected.value ? "row-selected" : "",
+    onClick: () => { selected.value = index; },
+  };
+}
 
 async function load() {
   config.value = await invoke<AppConfig>("get_config");
@@ -48,18 +109,21 @@ async function save() {
 }
 function addAccount(acc: Account) {
   if (config.value.account.some((a) => a.uid === acc.uid)) {
-    status.value = "该账号已添加";
+    setStatus("该账号已添加", "warning");
     return;
   }
   config.value.account.push(acc);
+  selected.value = config.value.account.length - 1;
   save();
   showAdd.value = false;
-  status.value = "添加成功";
+  setStatus("添加成功", "success");
 }
 async function startQrLogin() {
+  qrImage.value = "";
   const [ticket, url] = await invoke<[string, string]>("create_qr_login");
-  qrImage.value = await QRCode.toDataURL(url, { width: 240 });
+  qrImage.value = await QRCode.toDataURL(url, { width: 240, margin: 1 });
   const timer = setInterval(async () => {
+    if (!showAdd.value) { clearInterval(timer); return; }
     const acc = await invoke<Account | null>("poll_qr_login", { ticket });
     if (acc) {
       clearInterval(timer);
@@ -71,41 +135,53 @@ async function cookieLogin() {
   try {
     addAccount(await invoke<Account>("cookie_login", { cookie: cookieText.value }));
   } catch (e) {
-    status.value = String(e);
+    setStatus(String(e), "error");
   }
 }
 async function startScan() {
-  if (selected.value < 0) { status.value = "没有选择任何账号"; return; }
+  if (selected.value < 0) { setStatus("没有选择任何账号", "warning"); return; }
   scanning.value = true;
+  scanMode.value = "screen";
+  setStatus("正在监视屏幕，等待游戏二维码出现…");
   await invoke("start_screen_scan");
 }
 async function stopScan() {
   scanning.value = false;
+  scanMode.value = "";
+  setStatus("已停止监视");
   await invoke("stop_scan");
 }
-
 async function startLive() {
-  if (selected.value < 0) { status.value = "没有选择任何账号"; return; }
+  if (selected.value < 0) { setStatus("没有选择任何账号", "warning"); return; }
+  if (!roomId.value.trim()) { setStatus("请输入直播间链接或 ID", "warning"); return; }
   scanning.value = true;
+  scanMode.value = "live";
+  setStatus("正在解析直播流…");
   try {
     await invoke("start_live_scan", { platform: platform.value, roomId: roomId.value });
+    setStatus("正在监视直播间，等待游戏二维码出现…");
   } catch (e) {
     scanning.value = false;
-    status.value = String(e);
+    scanMode.value = "";
+    setStatus(String(e), "error");
   }
 }
 async function biliLogin(geetest?: [string, string, string]) {
-  const r = await invoke<any>("bili_login", {
-    account: biliAccount.value, pwd: biliPwd.value, geetest: geetest ?? null,
-  });
-  if (r.code === 0) { addAccount(r.account); return; }
-  if (r.code === 200000) {
-    const cap = await invoke<any>("bili_captcha");
-    const validate = await runGeetest(cap.gt, cap.challenge);
-    await biliLogin([cap.session_id, validate.geetest_challenge, validate.geetest_validate]);
-    return;
+  try {
+    const r = await invoke<any>("bili_login", {
+      account: biliAccount.value, pwd: biliPwd.value, geetest: geetest ?? null,
+    });
+    if (r.code === 0) { addAccount(r.account); return; }
+    if (r.code === 200000) {
+      const cap = await invoke<any>("bili_captcha");
+      const validate = await runGeetest(cap.gt, cap.challenge);
+      await biliLogin([cap.session_id, validate.geetest_challenge, validate.geetest_validate]);
+      return;
+    }
+    setStatus(r.message || `B服登录失败 code=${r.code}`, "error");
+  } catch (e) {
+    setStatus(String(e), "error");
   }
-  status.value = r.message || `B服登录失败 code=${r.code}`;
 }
 async function smsSend() {
   const r = await invoke<any>("sms_send_code", { mobile: mobile.value, aigis: null });
@@ -114,14 +190,44 @@ async function smsSend() {
     const aigis = `${r.geetest.session_id};${btoa(JSON.stringify(validate))}`;
     await invoke("sms_send_code", { mobile: mobile.value, aigis });
   }
-  status.value = "验证码已发送（确认登录接口待逆向，暂不可用）";
+  setStatus("验证码已发送（确认登录接口待逆向，暂不可用）", "warning");
 }
 async function copyCookie() {
-  const acc = config.value.account[selected.value];
-  if (!acc || acc.type === "崩坏3B服") { status.value = "暂时不支持B服Cookie"; return; }
+  const acc = selectedAccount.value;
+  if (!acc || acc.type === "崩坏3B服") { setStatus("暂时不支持B服Cookie", "warning"); return; }
   await navigator.clipboard.writeText(
     `stoken=${acc.access_key}; stuid=${acc.uid}; mid=${acc.mid}`);
-  status.value = "Cookie 已复制（注意剪贴板泄露风险）";
+  setStatus("Cookie 已复制（注意剪贴板泄露风险）", "success");
+}
+function deleteSelected() {
+  if (selected.value < 0) return;
+  config.value.account.splice(selected.value, 1);
+  selected.value = -1;
+  save();
+}
+function setDefault() {
+  if (selected.value < 0) return;
+  config.value.last_account = selected.value + 1;
+  save();
+  setStatus("已设为默认账号", "success");
+}
+
+async function doConfirm() {
+  const state = confirmState.value;
+  confirmState.value = null;
+  const acc = selectedAccount.value;
+  if (!state || !acc) return;
+  try {
+    const ok = acc.type === "崩坏3B服"
+      ? await invoke<boolean>("confirm_bh3_bili", { account: acc, ticket: state.ticket })
+      : await invoke<boolean>("confirm_login", {
+          account: acc, gameId: state.gameId, ticket: state.ticket,
+        });
+    setStatus(ok ? "扫码成功!" : "扫码二次确认失败!", ok ? "success" : "error");
+    if (ok && config.value.auto_exit) window.close();
+  } catch (e) {
+    setStatus(String(e), "error");
+  }
 }
 
 onMounted(async () => {
@@ -130,119 +236,299 @@ onMounted(async () => {
     "qr-found",
     async (event) => {
       scanning.value = false;
-      const acc = config.value.account[selected.value];
-      const { game, gameId, ticket } = event.payload;
-      if (!config.value.auto_login &&
-          !confirm(`正在使用账号 ${acc.name}\n登录${game}\n确认登录？`)) return;
-      try {
-        const ok = acc.type === "崩坏3B服"
-          ? await invoke<boolean>("confirm_bh3_bili", { account: acc, ticket })
-          : await invoke<boolean>("confirm_login", { account: acc, gameId, ticket });
-        status.value = ok ? "扫码成功!" : "扫码二次确认失败!";
-        if (ok && config.value.auto_exit) window.close();
-      } catch (e) {
-        status.value = String(e);
-      }
+      scanMode.value = "";
+      confirmState.value = event.payload;
+      if (config.value.auto_login) await doConfirm();
     },
   );
+  await listen("live-stopped", () => {
+    scanning.value = false;
+    scanMode.value = "";
+    setStatus("直播流已中断或直播间未开播", "warning");
+  });
 });
 </script>
 
 <template>
-  <h3>MHY扫码器 (Tauri)</h3>
-  <div>
-    <button @click="showAdd = true">添加账号</button>
-    <button @click="selected >= 0 && (config.last_account = selected + 1, save())">
-      设为默认账号
-    </button>
-    <button v-if="selected >= 0"
-      @click="config.account.splice(selected, 1); selected = -1; save()">
-      删除账号
-    </button>
-  </div>
+  <NConfigProvider :theme="theme">
+    <NGlobalStyle />
+    <div class="page">
+      <header class="header">
+        <div>
+          <h1>MHY 扫码器</h1>
+          <NText depth="3">Tauri 安全改进版 · 令牌加密存储 · 无硬编码 Cookie</NText>
+        </div>
+        <NSpace align="center">
+          <NSelect
+            v-model:value="themeMode"
+            :options="themeOptions"
+            size="small"
+            style="width: 110px"
+          />
+          <NTag v-if="scanning" type="success" round>监视中</NTag>
+          <NTag v-else round>待机</NTag>
+        </NSpace>
+      </header>
 
-  <table>
-    <thead>
-      <tr><th>序号</th><th>UID</th><th>用户名</th><th>类型</th><th>备注</th></tr>
-    </thead>
-    <tbody>
-      <tr v-for="(acc, i) in config.account" :key="acc.uid"
-          :class="{ selected: i === selected }" @click="selected = i">
-        <td>{{ i + 1 }}</td><td>{{ acc.uid }}</td><td>{{ acc.name }}</td>
-        <td>{{ acc.type }}</td>
-        <td><input v-model="acc.note" @change="save" /></td>
-      </tr>
-    </tbody>
-  </table>
+      <NAlert v-if="status" :type="statusType" :bordered="false" class="status">
+        {{ status }}
+      </NAlert>
 
-  <p>当前选中：{{ selected >= 0 ? config.account[selected].name : "未选中" }}</p>
-  <button :class="{ active: scanning }" @click="scanning ? stopScan() : startScan()">
-    {{ scanning ? "监视屏幕中" : "监视屏幕" }}
-  </button>
-  <select v-model="platform">
-    <option value="douyin">抖音</option>
-    <option value="bilibili">BiliBili</option>
-  </select>
-  <input v-model="roomId" placeholder="直播间链接或ID" inputmode="numeric" />
-  <button :class="{ active: scanning }" @click="scanning ? stopScan() : startLive()">
-    监视直播间
-  </button>
-  <button @click="copyCookie">复制Cookie</button>
+      <NCard title="账号" size="small" class="card">
+        <template #header-extra>
+          <NSpace>
+            <NButton size="small" type="primary" @click="showAdd = true; startQrLogin()">
+              添加账号
+            </NButton>
+            <NButton size="small" :disabled="selected < 0" @click="setDefault">
+              设为默认
+            </NButton>
+            <NButton size="small" :disabled="selected < 0" @click="copyCookie">
+              复制 Cookie
+            </NButton>
+            <NButton size="small" type="error" ghost :disabled="selected < 0" @click="deleteSelected">
+              删除
+            </NButton>
+          </NSpace>
+        </template>
+        <NDataTable
+          :columns="columns"
+          :data="config.account"
+          :row-props="rowProps"
+          :bordered="false"
+          size="small"
+          :max-height="220"
+        >
+          <template #empty>还没有账号，点击右上角添加</template>
+        </NDataTable>
+        <div class="selected-line">
+          当前选中：
+          <NText strong>{{ selectedAccount ? selectedAccount.name : "未选中" }}</NText>
+          <NText v-if="selectedAccount" depth="3">
+            （{{ selectedAccount.type }} · UID {{ selectedAccount.uid }}）
+          </NText>
+        </div>
+      </NCard>
 
-  <div>
-    <label><input type="checkbox" v-model="config.auto_login" @change="save" /> 自动二次确认</label>
-    <label><input type="checkbox" v-model="config.auto_start" @change="save" /> 启动时自动监视屏幕</label>
-    <label><input type="checkbox" v-model="config.auto_exit" @change="save" /> 扫码成功后自动退出</label>
-  </div>
-  <fieldset>
-    <legend>安全设置</legend>
-    <label>
-      <input type="checkbox" v-model="config.allow_v6qbb_dispatch" @change="save" />
-      允许请求 api.v6qbb.cloud 获取B服 dispatch（默认关）
-    </label>
-    <div>
-      抖音 Cookie（抖音监视失败时填浏览器里 live.douyin.com 的 Cookie）：
-      <input v-model="config.douyin_cookie" @change="save" size="40" />
-    </div>
-    <div>
-      自备B服 dispatch：
-      <input v-model="config.bh3_dispatch" @change="save" size="40" />
-    </div>
-  </fieldset>
-  <p>{{ status }}</p>
+      <NCard title="扫码监视" size="small" class="card">
+        <NSpace vertical size="medium">
+          <NSpace align="center">
+            <NButton
+              :type="scanning && scanMode === 'screen' ? 'warning' : 'primary'"
+              @click="scanning ? stopScan() : startScan()"
+            >
+              {{ scanning && scanMode === "screen" ? "监视屏幕中，点击停止" : "监视屏幕" }}
+            </NButton>
+            <NText depth="3">识别主显示器上的游戏登录二维码</NText>
+          </NSpace>
+          <NDivider style="margin: 0" />
+          <NInputGroup>
+            <NSelect v-model:value="platform" :options="platformOptions" style="width: 150px" />
+            <NInput v-model:value="roomId" placeholder="直播间链接或 ID" clearable />
+            <NButton
+              :type="scanning && scanMode === 'live' ? 'warning' : 'primary'"
+              @click="scanning ? stopScan() : startLive()"
+            >
+              {{ scanning && scanMode === "live" ? "监视直播中，点击停止" : "监视直播间" }}
+            </NButton>
+          </NInputGroup>
+        </NSpace>
+      </NCard>
 
-  <div v-if="showAdd" class="dialog">
-    <div>
-      <button @click="addTab = 'sms'">短信登录</button>
-      <button @click="addTab = 'qr'; startQrLogin()">扫码登录</button>
-      <button @click="addTab = 'cookie'">Cookie登录</button>
-      <button @click="addTab = 'bili'">Bilibili崩坏3登录</button>
-      <button @click="showAdd = false">关闭</button>
+      <NCollapse>
+        <NCollapseItem title="选项与安全设置" name="settings">
+          <NSpace vertical size="medium">
+            <NGrid :cols="2" :x-gap="56" :y-gap="16">
+              <NGridItem>
+                <NSpace align="center" justify="space-between" class="setting-item">
+                  <span>自动确认
+                    <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                      识别到二维码后自动确认登录，不再弹窗询问。开启后注意：屏幕上出现别人的二维码也会登录你的账号。</NPopover>
+                  </span>
+                  <NSwitch v-model:value="config.auto_login" @update:value="save" />
+                </NSpace>
+              </NGridItem>
+              <NGridItem>
+                <NSpace align="center" justify="space-between" class="setting-item">
+                  <span>启动监视
+                    <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                      程序启动时自动用默认账号开始监视屏幕。</NPopover>
+                  </span>
+                  <NSwitch v-model:value="config.auto_start" @update:value="save" />
+                </NSpace>
+              </NGridItem>
+              <NGridItem>
+                <NSpace align="center" justify="space-between" class="setting-item">
+                  <span>成功退出
+                    <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                      扫码登录成功后自动关闭程序。</NPopover>
+                  </span>
+                  <NSwitch v-model:value="config.auto_exit" @update:value="save" />
+                </NSpace>
+              </NGridItem>
+              <NGridItem>
+                <NSpace align="center" justify="space-between" class="setting-item">
+                  <span>v6qbb 接口
+                    <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                      允许请求 api.v6qbb.cloud 获取崩坏3 B服 dispatch。默认关闭；不填自备 dispatch 时，B服确认登录需要开启。</NPopover>
+                  </span>
+                  <NSwitch v-model:value="config.allow_v6qbb_dispatch" @update:value="save" />
+                </NSpace>
+              </NGridItem>
+            </NGrid>
+            <NForm label-placement="left" label-width="110" size="small">
+              <NFormItem :show-feedback="false">
+                <template #label>
+                  抖音 Cookie
+                  <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                    抖音监视失败（被风控）时，填浏览器里 live.douyin.com 的 Cookie。仅保存在本地配置中。</NPopover>
+                </template>
+                <NInput
+                  v-model:value="config.douyin_cookie"
+                  type="password"
+                  show-password-on="click"
+                  placeholder="可选"
+                  @change="save"
+                />
+              </NFormItem>
+              <NFormItem :show-feedback="false" style="margin-top: 12px">
+                <template #label>
+                  B服 dispatch
+                  <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                    自备的崩坏3 B服 dispatch 字符串。填了就不会请求 v6qbb 接口。</NPopover>
+                </template>
+                <NInput
+                  v-model:value="config.bh3_dispatch"
+                  placeholder="可选"
+                  @change="save"
+                />
+              </NFormItem>
+            </NForm>
+          </NSpace>
+        </NCollapseItem>
+      </NCollapse>
+
+      <NModal
+        v-model:show="showAdd"
+        preset="card"
+        title="添加账号"
+        style="width: 520px"
+        :mask-closable="false"
+      >
+        <NTabs v-model:value="addTab" type="line" animated>
+          <NTabPane name="qr" tab="扫码登录">
+            <div class="qr-box">
+              <img v-if="qrImage" :src="qrImage" alt="登录二维码" class="qr-img" />
+              <NText v-else depth="3">正在生成二维码…</NText>
+              <NText depth="3">打开米游社 APP，扫一扫登录</NText>
+              <NButton size="small" @click="startQrLogin">刷新二维码</NButton>
+            </div>
+          </NTabPane>
+          <NTabPane name="cookie" tab="Cookie 登录">
+            <NSpace vertical>
+              <NInput
+                v-model:value="cookieText"
+                type="textarea"
+                :rows="4"
+                placeholder="在这里粘贴包含 stoken / mid / stuid 的 Cookie…"
+              />
+              <NButton type="primary" block @click="cookieLogin">登录</NButton>
+            </NSpace>
+          </NTabPane>
+          <NTabPane name="bili" tab="Bilibili 崩坏3">
+            <NSpace vertical>
+              <NInput v-model:value="biliAccount" placeholder="B站账号" />
+              <NInput
+                v-model:value="biliPwd"
+                type="password"
+                show-password-on="click"
+                placeholder="B站密码（RSA 加密传输）"
+                @keyup.enter="biliLogin()"
+              />
+              <NButton type="primary" block @click="biliLogin()">登录</NButton>
+            </NSpace>
+          </NTabPane>
+          <NTabPane name="sms" tab="短信登录">
+            <NSpace vertical>
+              <NInputGroup>
+                <NInput v-model:value="mobile" placeholder="+86 手机号码" maxlength="11" />
+                <NButton @click="smsSend">发送验证码</NButton>
+              </NInputGroup>
+              <NInput v-model:value="smsCode" placeholder="收到的验证码" />
+              <NAlert type="warning" :bordered="false">
+                短信确认登录接口原版已损坏，待逆向后启用，目前只能发码。
+              </NAlert>
+            </NSpace>
+          </NTabPane>
+        </NTabs>
+      </NModal>
+
+      <NModal
+        :show="!!confirmState && !config.auto_login"
+        preset="dialog"
+        title="确认登录"
+        positive-text="确认登录"
+        negative-text="取消"
+        @positive-click="doConfirm"
+        @negative-click="confirmState = null"
+        @close="confirmState = null"
+      >
+        正在使用账号 <NText strong>{{ selectedAccount?.name }}</NText>
+        登录 <NText strong>{{ confirmState?.game }}</NText>，确认吗？
+      </NModal>
     </div>
-    <div v-if="addTab === 'qr'">
-      <p>打开米游社APP，扫一扫登录</p>
-      <img v-if="qrImage" :src="qrImage" alt="登录二维码" />
-    </div>
-    <div v-else-if="addTab === 'cookie'">
-      <input v-model="cookieText" placeholder="在这里粘贴包含SToken的Cookie..." size="50" />
-      <button @click="cookieLogin">登录</button>
-    </div>
-    <div v-else-if="addTab === 'bili'">
-      <input v-model="biliAccount" placeholder="请输入账号..." />
-      <input v-model="biliPwd" :type="showPwd ? 'text' : 'password'" placeholder="请输入密码..." />
-      <label><input type="checkbox" v-model="showPwd" /> 显示密码</label>
-      <button @click="biliLogin()">登录</button>
-    </div>
-    <div v-else>
-      <span>+86</span>
-      <input v-model="mobile" placeholder="请输入手机号码" maxlength="11" />
-      <button @click="smsSend">发送</button>
-      <input v-model="smsCode" placeholder="请输入收到的验证码" />
-      <p>短信确认登录接口原版已损坏，待逆向后启用。</p>
-    </div>
-  </div>
+  </NConfigProvider>
 </template>
 
 <style scoped>
-.dialog { border: 1px solid #888; padding: 12px; margin-top: 12px; }
+.page {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 100vh;
+  box-sizing: border-box;
+}
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.header h1 {
+  margin: 0;
+  font-size: 22px;
+}
+.card {
+  border-radius: 12px;
+}
+.status {
+  border-radius: 8px;
+}
+.setting-item {
+  padding: 8px 12px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 8px;
+}
+.selected-line {
+  margin-top: 10px;
+}
+.qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0;
+}
+.qr-img {
+  width: 240px;
+  height: 240px;
+  border-radius: 8px;
+  background: #fff;
+  padding: 8px;
+}
+:deep(.row-selected td) {
+  background: rgba(99, 226, 183, 0.14) !important;
+}
 </style>

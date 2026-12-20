@@ -6,10 +6,12 @@
     },
     "windows": [
       {
-        "height": 680,
-        "resizable": false,
+        "height": 860,
+        "resizable": true,
         "title": "MHY扫码器",
-        "width": 560
+        "width": 780,
+        "minWidth": 640,
+        "minHeight": 640
       }
     ]
   },
