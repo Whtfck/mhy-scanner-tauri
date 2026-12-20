@@ -1,0 +1,336 @@
+mod screen;
+mod secure;
+
+use mhy_core::{bili_sdk, config, live, mhy_api, models, stream};
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use models::{Account, AppConfig, GeetestData};
+use tauri::{Emitter, State};
+
+struct AppState {
+    api: mhy_api::MhyApi,
+    scanning: Arc<AtomicBool>,
+}
+
+#[tauri::command]
+fn get_config() -> AppConfig {
+    let mut cfg = config::load();
+    for acc in &mut cfg.account {
+        acc.access_key = secure::unprotect(&acc.access_key);
+    }
+    cfg
+}
+
+#[tauri::command]
+fn save_config(cfg: AppConfig) -> Result<(), String> {
+    let mut stored = cfg.clone();
+    for acc in &mut stored.account {
+        acc.access_key = secure::protect(&acc.access_key);
+    }
+    config::save(&stored).map_err(|e| e.to_string())
+}
+
+/// 米游社扫码登录：创建二维码，返回 [ticket, url]
+#[tauri::command]
+async fn create_qr_login(state: State<'_, AppState>) -> Result<(String, String), String> {
+    state.api.create_qr_login().await.map_err(|e| e.to_string())
+}
+
+/// 轮询扫码登录；成功返回账号
+#[tauri::command]
+async fn poll_qr_login(
+    state: State<'_, AppState>,
+    ticket: String,
+) -> Result<Option<Account>, String> {
+    match state.api.query_qr_login(&ticket).await {
+        Ok(Some((uid, mid, stoken))) => {
+            let name = state.api.nickname(&uid).await.unwrap_or_default();
+            Ok(Some(Account {
+                uid,
+                name,
+                account_type: "官服".into(),
+                note: String::new(),
+                access_key: stoken,
+                mid,
+            }))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Cookie 登录：解析 stoken/mid/stuid 后取昵称
+#[tauri::command]
+async fn cookie_login(state: State<'_, AppState>, cookie: String) -> Result<Account, String> {
+    let get = |key: &str| {
+        cookie.split(';').find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k == key).then(|| v.to_string())
+        })
+    };
+    let uid = get("stuid")
+        .or_else(|| get("ltuid"))
+        .or_else(|| get("account_id"))
+        .ok_or("Cookie格式错误")?;
+    let stoken = get("stoken").ok_or("Cookie格式错误")?;
+    let mid = get("mid").ok_or("Cookie格式错误")?;
+    let name = state.api.nickname(&uid).await.map_err(|e| e.to_string())?;
+    Ok(Account {
+        uid,
+        name,
+        account_type: "官服".into(),
+        note: String::new(),
+        access_key: stoken,
+        mid,
+    })
+}
+
+/// 开始监视屏幕：后台循环识别，命中后发 "qr-found" 事件给前端确认，
+/// 前端确认后调用 confirm_login。auto_login 时前端可直接确认。
+#[tauri::command]
+fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let scanning = state.scanning.clone();
+    std::thread::spawn(move || {
+        let mut last_ticket = String::new();
+        while scanning.load(Ordering::SeqCst) {
+            if let Some((game, ticket)) = screen::scan_screen_once() {
+                if ticket != last_ticket {
+                    last_ticket = ticket.clone();
+                    let _ = app.emit(
+                        "qr-found",
+                        serde_json::json!({
+                            "game": game.label(),
+                            "gameId": game as i64,
+                            "ticket": ticket,
+                        }),
+                    );
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        scanning.store(false, Ordering::SeqCst);
+    });
+}
+
+#[tauri::command]
+fn stop_scan(state: State<'_, AppState>) {
+    state.scanning.store(false, Ordering::SeqCst);
+}
+
+/// 官服确认登录：Panda scan -> passport scan -> confirm
+#[tauri::command]
+async fn confirm_login(
+    state: State<'_, AppState>,
+    account: Account,
+    game_id: i64,
+    ticket: String,
+) -> Result<bool, String> {
+    let game = match game_id {
+        1 => models::GameType::Honkai3,
+        4 => models::GameType::Genshin,
+        8 => models::GameType::HonkaiStarRail,
+        12 => models::GameType::ZenlessZoneZero,
+        _ => return Err("未知游戏".into()),
+    };
+    if !state
+        .api
+        .check_stoken_valid(&account.access_key, &account.mid, &account.uid)
+        .await
+    {
+        return Err("登录状态失效，请重新添加账号".into());
+    }
+    let passport_url = state
+        .api
+        .panda_scan(game, &ticket)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !state
+        .api
+        .qr_login_step(&account.access_key, &account.mid, &passport_url, false)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    state
+        .api
+        .qr_login_step(&account.access_key, &account.mid, &passport_url, true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+
+/// B服账号密码登录；code=200000 时前端弹极验后带参数重试
+#[tauri::command]
+async fn bili_login(
+    account: String,
+    pwd: String,
+    geetest: Option<(String, String, String)>,
+) -> Result<serde_json::Value, String> {
+    let sdk = bili_sdk::BiliSdk::new();
+    let gt = geetest
+        .as_ref()
+        .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()));
+    let r = sdk.login(&account, &pwd, gt).await.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "code": r.code, "message": r.message,
+        "account": if r.code == 0 {
+            serde_json::json!({
+                "uid": r.uid, "name": r.uname, "type": "崩坏3B服",
+                "note": "", "access_key": r.access_key, "mid": ""
+            })
+        } else { serde_json::Value::Null }
+    }))
+}
+
+#[tauri::command]
+async fn bili_captcha() -> Result<GeetestData, String> {
+    bili_sdk::BiliSdk::new()
+        .start_captcha()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 短信发码；返回极验数据（需要时）或 null
+#[tauri::command]
+async fn sms_send_code(
+    state: State<'_, AppState>,
+    mobile: String,
+    aigis: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let (code, geetest) = state
+        .api
+        .create_login_captcha(&mobile, aigis.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "retcode": code, "geetest": geetest }))
+}
+
+/// 开始监视直播间：解析流地址 -> FFmpeg 拉流 -> 逐帧识别
+#[tauri::command]
+async fn start_live_scan(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    platform: String,
+    room_id: String,
+) -> Result<(), String> {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let client = reqwest_client();
+    let (status, url) = if platform == "douyin" {
+        live::douyin_stream_url(&client, &room_id).await
+    } else {
+        live::bilibili_stream_url(&client, &room_id).await
+    }
+    .map_err(|e| {
+        state.scanning.store(false, Ordering::SeqCst);
+        e.to_string()
+    })?;
+    if status != live::LiveStatus::Normal {
+        state.scanning.store(false, Ordering::SeqCst);
+        return Err(format!("直播间状态异常: {status:?}"));
+    }
+    let scanning = state.scanning.clone();
+    std::thread::spawn(move || {
+        let mut last_ticket = String::new();
+        let result = stream::run_ffmpeg_stream(&url, scanning.clone(), |frame, w, h| {
+            if let Some((game, ticket)) = screen::decode_bgr_frame(frame, w, h) {
+                if ticket != last_ticket {
+                    last_ticket = ticket.clone();
+                    let _ = app.emit(
+                        "qr-found",
+                        serde_json::json!({
+                            "game": game.label(), "gameId": game as i64, "ticket": ticket
+                        }),
+                    );
+                    return false;
+                }
+            }
+            true
+        });
+        if let Ok(false) = result {
+            let _ = app.emit("live-stopped", ());
+        }
+        scanning.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+fn reqwest_client() -> mhy_core::reqwest::Client {
+    mhy_core::reqwest::Client::new()
+}
+
+/// B服确认登录。dispatch 优先用用户自备值；为空且用户显式允许时才请求 v6qbb。
+#[tauri::command]
+async fn confirm_bh3_bili(
+    state: State<'_, AppState>,
+    account: Account,
+    ticket: String,
+) -> Result<bool, String> {
+    let cfg = get_config();
+    let dispatch = if !cfg.bh3_dispatch.is_empty() {
+        cfg.bh3_dispatch.clone()
+    } else if cfg.allow_v6qbb_dispatch {
+        reqwest_client()
+            .get("https://api.v6qbb.cloud/get_bh3_bilibili_oa")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .text()
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        return Err("未配置 B服 dispatch，且未允许请求 api.v6qbb.cloud（设置中可开启）".into());
+    };
+    if !state
+        .api
+        .bh3_bili_scan_check(&ticket)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    state
+        .api
+        .bh3_bili_scan_confirm(
+            &ticket,
+            &account.uid,
+            &account.access_key,
+            &account.name,
+            &dispatch,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState {
+            api: mhy_api::MhyApi::new(),
+            scanning: Arc::new(AtomicBool::new(false)),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            create_qr_login,
+            poll_qr_login,
+            cookie_login,
+            start_screen_scan,
+            stop_scan,
+            confirm_login,
+            bili_login,
+            bili_captcha,
+            sms_send_code,
+            start_live_scan,
+            confirm_bh3_bili
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

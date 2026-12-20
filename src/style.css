@@ -1,0 +1,6 @@
+body { font-family: "Microsoft YaHei", sans-serif; margin: 16px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #bfb1f6; padding: 4px 8px; font-size: 13px; }
+tr.selected { background: #cecbd7; }
+button { margin: 4px; padding: 6px 14px; }
+button.active { background: #4b789a; color: #fff; }

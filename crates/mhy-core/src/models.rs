@@ -1,0 +1,99 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerType {
+    Official,
+    Bh3Bilibili,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameType {
+    Honkai3 = 1,
+    Genshin = 4,
+    HonkaiStarRail = 8,
+    ZenlessZoneZero = 12,
+    Honkai3Bilibili = 10000,
+}
+
+impl GameType {
+    pub fn scan_url(self) -> Option<&'static str> {
+        match self {
+            GameType::Honkai3 => Some("https://api-sdk.mihoyo.com/bh3_cn/combo/panda/qrcode/scan"),
+            GameType::Genshin => Some("https://api-sdk.mihoyo.com/hk4e_cn/combo/panda/qrcode/scan"),
+            GameType::HonkaiStarRail => {
+                Some("https://api-sdk.mihoyo.com/hkrpg_cn/combo/panda/qrcode/scan")
+            }
+            GameType::ZenlessZoneZero => {
+                Some("https://api-sdk.mihoyo.com/nap_cn/combo/panda/qrcode/scan")
+            }
+            GameType::Honkai3Bilibili => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            GameType::Honkai3 => "崩坏3",
+            GameType::Genshin => "原神",
+            GameType::HonkaiStarRail => "星穹铁道",
+            GameType::ZenlessZoneZero => "绝区零",
+            GameType::Honkai3Bilibili => "BiliBili崩坏3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Account {
+    pub uid: String,
+    pub name: String,
+    /// "官服" 或 "崩坏3B服"，与原版配置兼容
+    #[serde(rename = "type")]
+    pub account_type: String,
+    pub note: String,
+    /// 官服为 stoken，B服为 access_key
+    pub access_key: String,
+    pub mid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub auto_exit: bool,
+    pub auto_login: bool,
+    pub auto_start: bool,
+    pub account: Vec<Account>,
+    pub last_account: usize,
+    pub num: usize,
+    /// 安全改进：是否允许请求 api.v6qbb.cloud 获取 B服 dispatch（默认关）
+    #[serde(default)]
+    pub allow_v6qbb_dispatch: bool,
+    /// 用户自备的 B服 dispatch 字符串（优先于远程获取）
+    #[serde(default)]
+    pub bh3_dispatch: String,
+    /// 抖音直播请求是否使用用户自备 Cookie（默认空，不硬编码）
+    #[serde(default)]
+    pub douyin_cookie: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            auto_exit: false,
+            auto_login: false,
+            auto_start: false,
+            account: Vec::new(),
+            last_account: 0,
+            num: 0,
+            allow_v6qbb_dispatch: false,
+            bh3_dispatch: String::new(),
+            douyin_cookie: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeetestData {
+    pub action_type: String,
+    pub session_id: String,
+    pub mmt_type: i64,
+    pub gt: String,
+    pub challenge: String,
+    pub server_type: ServerType,
+}
