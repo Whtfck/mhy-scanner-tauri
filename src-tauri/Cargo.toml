@@ -7,6 +7,9 @@ edition = "2021"
 name = "mhy_scanner_tauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -15,8 +18,6 @@ tauri = { version = "2", features = [] }
 mhy-core = { path = "../crates/mhy-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-image24 = { package = "image", version = "0.24" }
-bardecoder = "0.5"
 xcap = "0.3"
 base64 = "0.22"
 

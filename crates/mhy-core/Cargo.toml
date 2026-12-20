@@ -15,3 +15,4 @@ base64 = "0.22"
 rsa = "0.9"
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
+rxing = { version = "0.9", default-features = false, features = ["decoders", "encoders", "encoding_rs", "qrcode"] }

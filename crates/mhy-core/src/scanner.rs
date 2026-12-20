@@ -19,6 +19,47 @@ pub fn parse_game_qrcode(text: &str) -> Option<(GameType, String)> {
 }
 
 
+/// 用 ZXing 的 Rust 移植 rxing 解码灰度帧（原版用 ZXing-C++）。
+/// bardecoder 对大图/小二维码识别率太差，已弃用。
+pub fn decode_luma(luma: &[u8], width: u32, height: u32) -> Option<(GameType, String)> {
+    use rxing::common::HybridBinarizer;
+    use rxing::{BarcodeFormat, BinaryBitmap, DecodeHints, Luma8Source, MultiFormatReader, Reader};
+    use std::collections::HashSet;
+
+    let mut hints = DecodeHints::default();
+    hints.TryHarder = Some(true);
+    hints.PossibleFormats = Some(HashSet::from([BarcodeFormat::QR_CODE]));
+
+    // 全图 + 中心裁剪各试一次，提高小二维码命中率
+    for (data, w, h) in [
+        (luma.to_vec(), width, height),
+        crop_center(luma, width, height),
+    ] {
+        let Ok(source) = Luma8Source::new(data, w, h) else { continue };
+        let mut bitmap = BinaryBitmap::new(HybridBinarizer::new(source));
+        let mut reader = MultiFormatReader::default();
+        if let Ok(result) = reader.decode_with_hints(&mut bitmap, &hints) {
+            if let Some(hit) = parse_game_qrcode(result.getText()) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn crop_center(luma: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    let cw = width * 3 / 4;
+    let ch = height * 3 / 4;
+    let x0 = (width - cw) / 2;
+    let y0 = (height - ch) / 2;
+    let mut out = Vec::with_capacity((cw * ch) as usize);
+    for y in y0..y0 + ch {
+        let start = (y * width + x0) as usize;
+        out.extend_from_slice(&luma[start..start + cw as usize]);
+    }
+    (out, cw, ch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +78,30 @@ mod tests {
         let (game, ticket) = parse_game_qrcode(text).unwrap();
         assert_eq!(game, GameType::Honkai3);
         assert_eq!(ticket, "644c22b06fd4de50d3fd5e36");
+    }
+
+    #[test]
+    fn decode_generated_qr() {
+        // 用 rxing 编码一个游戏二维码，再解码验证整条链路
+        use rxing::{BarcodeFormat, EncodeHints, MultiFormatWriter, Writer};
+        let text = "https://user.mihoyo.com/qr_code_in_game.html?app_id=12&app_name=%E7%BB%9D%E5%8C%BA%E9%9B%B6&bbs=true&biz_key=nap_cn&expire=1725289083&ticket=66cf3afb2a1c7a308832bd56";
+        let writer = MultiFormatWriter::default();
+        let matrix = writer
+            .encode_with_hints(text, &BarcodeFormat::QR_CODE, 400, 400, &EncodeHints::default())
+            .unwrap();
+        // 放到 1280x720 灰度画布中央，模拟屏幕截图
+        let (w, h) = (1280u32, 720u32);
+        let mut luma = vec![255u8; (w * h) as usize];
+        for y in 0..400 {
+            for x in 0..400 {
+                if matrix.get(x, y) {
+                    luma[((y + 160) * w + x + 440) as usize] = 0;
+                }
+            }
+        }
+        let (game, ticket) = decode_luma(&luma, w, h).expect("should decode");
+        assert_eq!(game, GameType::ZenlessZoneZero);
+        assert_eq!(ticket, "66cf3afb2a1c7a308832bd56");
     }
 
     #[test]

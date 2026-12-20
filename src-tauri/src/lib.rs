@@ -225,7 +225,7 @@ async fn start_live_scan(
     }
     let client = reqwest_client();
     let (status, url) = if platform == "douyin" {
-        live::douyin_stream_url(&client, &room_id).await
+        live::douyin_stream_url(&client, &room_id, &get_config().douyin_cookie).await
     } else {
         live::bilibili_stream_url(&client, &room_id).await
     }

@@ -183,7 +183,7 @@ onMounted(async () => {
     <option value="douyin">抖音</option>
     <option value="bilibili">BiliBili</option>
   </select>
-  <input v-model="roomId" placeholder="直播间ID" inputmode="numeric" />
+  <input v-model="roomId" placeholder="直播间链接或ID" inputmode="numeric" />
   <button :class="{ active: scanning }" @click="scanning ? stopScan() : startLive()">
     监视直播间
   </button>
@@ -200,6 +200,10 @@ onMounted(async () => {
       <input type="checkbox" v-model="config.allow_v6qbb_dispatch" @change="save" />
       允许请求 api.v6qbb.cloud 获取B服 dispatch（默认关）
     </label>
+    <div>
+      抖音 Cookie（抖音监视失败时填浏览器里 live.douyin.com 的 Cookie）：
+      <input v-model="config.douyin_cookie" @change="save" size="40" />
+    </div>
     <div>
       自备B服 dispatch：
       <input v-model="config.bh3_dispatch" @change="save" size="40" />
