@@ -26,15 +26,16 @@ pub fn decode_luma(luma: &[u8], width: u32, height: u32) -> Option<(GameType, St
     use rxing::{BarcodeFormat, BinaryBitmap, DecodeHints, Luma8Source, MultiFormatReader, Reader};
     use std::collections::HashSet;
 
-    let mut hints = DecodeHints::default();
-    hints.TryHarder = Some(true);
-    hints.PossibleFormats = Some(HashSet::from([BarcodeFormat::QR_CODE]));
-
-    // 全图 + 中心裁剪各试一次，提高小二维码命中率
-    for (data, w, h) in [
-        (luma.to_vec(), width, height),
-        crop_center(luma, width, height),
+    // 快速通道：不带 TryHarder 先扫全图，命中即返回（多数情况）
+    // 慢速通道：TryHarder + 中心裁剪，兜底小/糊二维码
+    for (try_harder, data, w, h) in [
+        (false, luma.to_vec(), width, height),
+        (true, crop_center(luma, width, height).0, width * 3 / 4, height * 3 / 4),
+        (true, luma.to_vec(), width, height),
     ] {
+        let mut hints = DecodeHints::default();
+        hints.TryHarder = Some(try_harder);
+        hints.PossibleFormats = Some(HashSet::from([BarcodeFormat::QR_CODE]));
         let Ok(source) = Luma8Source::new(data, w, h) else { continue };
         let mut bitmap = BinaryBitmap::new(HybridBinarizer::new(source));
         let mut reader = MultiFormatReader::default();

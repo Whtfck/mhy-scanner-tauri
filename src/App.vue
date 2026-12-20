@@ -49,8 +49,9 @@ const biliPwd = ref("");
 const mobile = ref("");
 const smsCode = ref("");
 const selected = ref(-1);
-const scanning = ref(false);
-const scanMode = ref<"screen" | "live" | "">("");
+const screenScanning = ref(false);
+const liveScanning = ref(false);
+const scanning = computed(() => screenScanning.value || liveScanning.value);
 const showAdd = ref(false);
 const addTab = ref<"qr" | "cookie" | "bili" | "sms">("qr");
 const cookieText = ref("");
@@ -144,29 +145,30 @@ async function cookieLogin() {
 }
 async function startScan() {
   if (selected.value < 0) { setStatus("没有选择任何账号", "warning"); return; }
-  scanning.value = true;
-  scanMode.value = "screen";
+  screenScanning.value = true;
   setStatus("正在监视屏幕，等待游戏二维码出现…");
   await invoke("start_screen_scan");
 }
-async function stopScan() {
-  scanning.value = false;
-  scanMode.value = "";
-  setStatus("已停止监视");
-  await invoke("stop_scan");
+async function stopScreen() {
+  screenScanning.value = false;
+  setStatus("已停止屏幕监视");
+  await invoke("stop_screen_scan");
+}
+async function stopLive() {
+  liveScanning.value = false;
+  setStatus("已停止直播监视");
+  await invoke("stop_live_scan");
 }
 async function startLive() {
   if (selected.value < 0) { setStatus("没有选择任何账号", "warning"); return; }
   if (!roomId.value.trim()) { setStatus("请输入直播间链接或 ID", "warning"); return; }
-  scanning.value = true;
-  scanMode.value = "live";
+  liveScanning.value = true;
   setStatus("正在解析直播流…");
   try {
     await invoke("start_live_scan", { platform: platform.value, roomId: roomId.value });
     setStatus("正在监视直播间，等待游戏二维码出现…");
   } catch (e) {
-    scanning.value = false;
-    scanMode.value = "";
+    liveScanning.value = false;
     setStatus(String(e), "error");
   }
 }
@@ -239,15 +241,15 @@ onMounted(async () => {
   await listen<{ game: string; gameId: number; ticket: string }>(
     "qr-found",
     async (event) => {
-      scanning.value = false;
-      scanMode.value = "";
+      screenScanning.value = false;
+      liveScanning.value = false;
+      invoke("stop_scan").catch(() => {});
       confirmState.value = event.payload;
       if (config.value.auto_login) await doConfirm();
     },
   );
   await listen("live-stopped", () => {
-    scanning.value = false;
-    scanMode.value = "";
+    liveScanning.value = false;
     setStatus("直播流已中断或直播间未开播", "warning");
   });
 });
@@ -319,10 +321,10 @@ onMounted(async () => {
         <NSpace vertical size="medium">
           <NSpace align="center">
             <NButton
-              :type="scanning && scanMode === 'screen' ? 'warning' : 'primary'"
-              @click="logEvent(scanning ? '点击停止屏幕监视' : '点击监视屏幕'); scanning ? stopScan() : startScan()"
+              :type="screenScanning ? 'warning' : 'primary'"
+              @click="logEvent(screenScanning ? '点击停止屏幕监视' : '点击监视屏幕'); screenScanning ? stopScreen() : startScan()"
             >
-              {{ scanning && scanMode === "screen" ? "监视屏幕中，点击停止" : "监视屏幕" }}
+              {{ screenScanning ? "监视屏幕中，点击停止" : "监视屏幕" }}
             </NButton>
             <NText depth="3">识别主显示器上的游戏登录二维码</NText>
           </NSpace>
@@ -331,10 +333,10 @@ onMounted(async () => {
             <NSelect v-model:value="platform" :options="platformOptions" style="width: 150px" />
             <NInput v-model:value="roomId" placeholder="直播间链接或 ID" clearable />
             <NButton
-              :type="scanning && scanMode === 'live' ? 'warning' : 'primary'"
-              @click="logEvent(scanning ? '点击停止直播监视' : '点击监视直播间'); scanning ? stopScan() : startLive()"
+              :type="liveScanning ? 'warning' : 'primary'"
+              @click="logEvent(liveScanning ? '点击停止直播监视' : '点击监视直播间'); liveScanning ? stopLive() : startLive()"
             >
-              {{ scanning && scanMode === "live" ? "监视直播中，点击停止" : "监视直播间" }}
+              {{ liveScanning ? "监视直播中，点击停止" : "监视直播间" }}
             </NButton>
           </NInputGroup>
         </NSpace>

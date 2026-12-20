@@ -11,7 +11,9 @@ use tauri::{Emitter, State};
 
 struct AppState {
     api: mhy_api::MhyApi,
-    scanning: Arc<AtomicBool>,
+    screen_scanning: Arc<AtomicBool>,
+    live_scanning: Arc<AtomicBool>,
+    last_ticket: Arc<std::sync::Mutex<String>>,
 }
 
 #[tauri::command]
@@ -92,16 +94,19 @@ async fn cookie_login(state: State<'_, AppState>, cookie: String) -> Result<Acco
 #[tauri::command]
 fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
     log::log("start_screen_scan");
-    if state.scanning.swap(true, Ordering::SeqCst) {
+    if state.screen_scanning.swap(true, Ordering::SeqCst) {
         return;
     }
-    let scanning = state.scanning.clone();
+    let scanning = state.screen_scanning.clone();
+    let last_ticket = state.last_ticket.clone();
     std::thread::spawn(move || {
-        let last_ticket = String::new();
         while scanning.load(Ordering::SeqCst) {
             if let Some((game, ticket)) = screen::scan_screen_once() {
-                if ticket != last_ticket {
-                    let _ = &last_ticket;
+                let fresh = {
+                    let mut last = last_ticket.lock().unwrap();
+                    if *last == ticket { false } else { *last = ticket.clone(); true }
+                };
+                if fresh {
                     log::log(&format!("二维码识别成功 game={} ticket={ticket}", game.label()));
                     let _ = app.emit(
                         "qr-found",
@@ -122,8 +127,21 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
 
 #[tauri::command]
 fn stop_scan(state: State<'_, AppState>) {
-    log::log("停止监视");
-    state.scanning.store(false, Ordering::SeqCst);
+    log::log("停止全部监视");
+    state.screen_scanning.store(false, Ordering::SeqCst);
+    state.live_scanning.store(false, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn stop_screen_scan(state: State<'_, AppState>) {
+    log::log("停止屏幕监视");
+    state.screen_scanning.store(false, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn stop_live_scan(state: State<'_, AppState>) {
+    log::log("停止直播监视");
+    state.live_scanning.store(false, Ordering::SeqCst);
 }
 
 /// 官服确认登录：Panda scan -> passport scan -> confirm
@@ -223,7 +241,7 @@ async fn start_live_scan(
     platform: String,
     room_id: String,
 ) -> Result<(), String> {
-    if state.scanning.swap(true, Ordering::SeqCst) {
+    if state.live_scanning.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
     log::log(&format!("start_live_scan platform={platform} room={room_id}"));
@@ -234,25 +252,28 @@ async fn start_live_scan(
         live::bilibili_stream_url(&client, &room_id).await
     }
     .map_err(|e| {
-        state.scanning.store(false, Ordering::SeqCst);
+        state.live_scanning.store(false, Ordering::SeqCst);
         e.to_string()
     })?;
     log::log(&format!("直播拉流地址获取成功 status={status:?}"));
     if status != live::LiveStatus::Normal {
-        state.scanning.store(false, Ordering::SeqCst);
+        state.live_scanning.store(false, Ordering::SeqCst);
         return Err(format!("直播间状态异常: {status:?}"));
     }
-    let scanning = state.scanning.clone();
+    let scanning = state.live_scanning.clone();
+    let last_ticket = state.last_ticket.clone();
     std::thread::spawn(move || {
-        let last_ticket = String::new();
         let mut result = Ok((false, 0u64));
         for (i, url) in urls.iter().enumerate() {
             if !scanning.load(Ordering::SeqCst) { break; }
             log::log(&format!("尝试拉流地址 {}/{}", i + 1, urls.len()));
             result = stream::run_ffmpeg_stream(url, scanning.clone(), |frame, w, h| {
             if let Some((game, ticket)) = screen::decode_bgr_frame(frame, w, h) {
-                if ticket != last_ticket {
-                    let _ = &last_ticket;
+                let fresh = {
+                    let mut last = last_ticket.lock().unwrap();
+                    if *last == ticket { false } else { *last = ticket.clone(); true }
+                };
+                if fresh {
                     log::log(&format!("二维码识别成功 game={} ticket={ticket}", game.label()));
                     let _ = app.emit(
                         "qr-found",
@@ -347,7 +368,9 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             api: mhy_api::MhyApi::new(),
-            scanning: Arc::new(AtomicBool::new(false)),
+            screen_scanning: Arc::new(AtomicBool::new(false)),
+            live_scanning: Arc::new(AtomicBool::new(false)),
+            last_ticket: Arc::new(std::sync::Mutex::new(String::new())),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -357,6 +380,8 @@ pub fn run() {
             cookie_login,
             start_screen_scan,
             stop_scan,
+            stop_screen_scan,
+            stop_live_scan,
             confirm_login,
             bili_login,
             bili_captcha,
