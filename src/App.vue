@@ -46,18 +46,17 @@ const platformOptions = [
 const roomId = ref("");
 const biliAccount = ref("");
 const biliPwd = ref("");
-const mobile = ref("");
 const kuroMobile = ref("");
 const kuroCode = ref("");
 const kuroSmsState = ref<{ ticket: string; uid: string } | null>(null);
 const kuroSmsCode = ref("");
-const smsCode = ref("");
 const selected = ref(-1);
 const screenScanning = ref(false);
 const liveScanning = ref(false);
 const scanning = computed(() => screenScanning.value || liveScanning.value);
 const showAdd = ref(false);
-const addTab = ref<"qr" | "cookie" | "bili" | "sms">("qr");
+const addCategory = ref<"mihoyo" | "kuro" | "bili">("mihoyo");
+const mihoyoMethod = ref<"qr" | "cookie">("qr");
 const cookieText = ref("");
 const qrImage = ref("");
 const status = ref("");
@@ -192,15 +191,6 @@ async function biliLogin(geetest?: [string, string, string]) {
   } catch (e) {
     setStatus(String(e), "error");
   }
-}
-async function smsSend() {
-  const r = await invoke<any>("sms_send_code", { mobile: mobile.value, aigis: null });
-  if (r.geetest) {
-    const validate = await runGeetest(r.geetest.gt, r.geetest.challenge);
-    const aigis = `${r.geetest.session_id};${btoa(JSON.stringify(validate))}`;
-    await invoke("sms_send_code", { mobile: mobile.value, aigis });
-  }
-  setStatus("验证码已发送（确认登录接口待逆向，暂不可用）", "warning");
 }
 async function copyCookie() {
   const acc = selectedAccount.value;
@@ -499,60 +489,112 @@ onMounted(async () => {
         style="width: 520px"
         :mask-closable="false"
       >
-        <NTabs v-model:value="addTab" type="line" animated>
-          <NTabPane name="qr" tab="扫码登录">
-            <div class="qr-box">
-              <img v-if="qrImage" :src="qrImage" alt="登录二维码" class="qr-img" />
-              <NText v-else depth="3">正在生成二维码…</NText>
-              <NText depth="3">打开米游社 APP，扫一扫登录</NText>
-              <NButton size="small" @click="logEvent('点击刷新二维码'); startQrLogin()">刷新二维码</NButton>
+        <NTabs
+          v-model:value="addCategory"
+          type="line"
+          animated
+          :pane-style="{ paddingTop: '4px' }"
+        >
+          <NTabPane name="mihoyo">
+            <template #tab>
+              <span class="service-tab-label">
+                米游社
+                <NPopover trigger="click" placement="top">
+                  <template #trigger>
+                    <NButton
+                      text
+                      size="tiny"
+                      class="service-tab-help"
+                      aria-label="米游社支持的游戏"
+                      @click.stop
+                    >?</NButton>
+                  </template>
+                  支持原神、绝区零等支持米游社扫码登录的游戏。
+                </NPopover>
+              </span>
+            </template>
+            <NTabs v-model:value="mihoyoMethod" type="segment" size="small" animated class="login-method-tabs">
+              <NTabPane name="qr" tab="扫码登录">
+                <div class="qr-box">
+                  <img v-if="qrImage" :src="qrImage" alt="登录二维码" class="qr-img" />
+                  <NText v-else depth="3">正在生成二维码…</NText>
+                  <NText depth="3">打开米游社 APP，扫一扫登录</NText>
+                  <NButton size="small" @click="logEvent('点击刷新二维码'); startQrLogin()">刷新二维码</NButton>
+                </div>
+              </NTabPane>
+              <NTabPane name="cookie" tab="Cookie 登录">
+                <NSpace vertical class="login-method-form">
+                  <NInput
+                    v-model:value="cookieText"
+                    type="textarea"
+                    :rows="4"
+                    placeholder="在这里粘贴包含 stoken / mid / stuid 的 Cookie…"
+                  />
+                  <NButton type="primary" block @click="logEvent('点击Cookie登录'); cookieLogin()">登录</NButton>
+                </NSpace>
+              </NTabPane>
+            </NTabs>
+          </NTabPane>
+          <NTabPane name="kuro">
+            <template #tab>
+              <span class="service-tab-label">
+                库街区
+                <NPopover trigger="click" placement="top">
+                  <template #trigger>
+                    <NButton
+                      text
+                      size="tiny"
+                      class="service-tab-help"
+                      aria-label="库街区支持的游戏"
+                      @click.stop
+                    >?</NButton>
+                  </template>
+                  支持鸣潮等库街区支持扫码登录的游戏。
+                </NPopover>
+              </span>
+            </template>
+            <div class="single-login-method">
+              <NSpace vertical>
+                <NInputGroup>
+                  <NInput v-model:value="kuroMobile" placeholder="库街区手机号" maxlength="11" />
+                  <NButton @click="logEvent('点击库街区发送验证码'); kuroSmsSend()">发送验证码</NButton>
+                </NInputGroup>
+                <NInput v-model:value="kuroCode" placeholder="收到的验证码" />
+                <NButton type="primary" block @click="logEvent('点击库街区登录'); kuroLogin()">登录</NButton>
+              </NSpace>
             </div>
           </NTabPane>
-          <NTabPane name="cookie" tab="Cookie 登录">
-            <NSpace vertical>
-              <NInput
-                v-model:value="cookieText"
-                type="textarea"
-                :rows="4"
-                placeholder="在这里粘贴包含 stoken / mid / stuid 的 Cookie…"
-              />
-              <NButton type="primary" block @click="logEvent('点击Cookie登录'); cookieLogin()">登录</NButton>
-            </NSpace>
-          </NTabPane>
-          <NTabPane name="bili" tab="Bilibili 崩坏3">
-            <NSpace vertical>
-              <NInput v-model:value="biliAccount" placeholder="B站账号" />
-              <NInput
-                v-model:value="biliPwd"
-                type="password"
-                show-password-on="click"
-                placeholder="B站密码（RSA 加密传输）"
-                @keyup.enter="biliLogin()"
-              />
-              <NButton type="primary" block @click="logEvent('点击B服登录'); biliLogin()">登录</NButton>
-            </NSpace>
-          </NTabPane>
-          <NTabPane name="kuro" tab="鸣潮">
-            <NSpace vertical>
-              <NInputGroup>
-                <NInput v-model:value="kuroMobile" placeholder="库街区手机号" maxlength="11" />
-                <NButton @click="logEvent('点击鸣潮发送验证码'); kuroSmsSend()">发送验证码</NButton>
-              </NInputGroup>
-              <NInput v-model:value="kuroCode" placeholder="收到的验证码" />
-              <NButton type="primary" block @click="logEvent('点击鸣潮登录'); kuroLogin()">登录</NButton>
-            </NSpace>
-          </NTabPane>
-          <NTabPane name="sms" tab="短信登录">
-            <NSpace vertical>
-              <NInputGroup>
-                <NInput v-model:value="mobile" placeholder="+86 手机号码" maxlength="11" />
-                <NButton @click="logEvent('点击发送验证码'); smsSend()">发送验证码</NButton>
-              </NInputGroup>
-              <NInput v-model:value="smsCode" placeholder="收到的验证码" />
-              <NAlert type="warning" :bordered="false">
-                短信确认登录接口原版已损坏，待逆向后启用，目前只能发码。
-              </NAlert>
-            </NSpace>
+          <NTabPane name="bili">
+            <template #tab>
+              <span class="service-tab-label">
+                BiliBili
+                <NPopover trigger="click" placement="top">
+                  <template #trigger>
+                    <NButton
+                      text
+                      size="tiny"
+                      class="service-tab-help"
+                      aria-label="BiliBili 支持的游戏"
+                      @click.stop
+                    >?</NButton>
+                  </template>
+                  支持崩坏3等 B 服游戏。
+                </NPopover>
+              </span>
+            </template>
+            <div class="single-login-method">
+              <NSpace vertical>
+                <NInput v-model:value="biliAccount" placeholder="B站账号" />
+                <NInput
+                  v-model:value="biliPwd"
+                  type="password"
+                  show-password-on="click"
+                  placeholder="B站密码（RSA 加密传输）"
+                  @keyup.enter="biliLogin()"
+                />
+                <NButton type="primary" block @click="logEvent('点击B服登录'); biliLogin()">登录</NButton>
+              </NSpace>
+            </div>
           </NTabPane>
         </NTabs>
       </NModal>
@@ -560,7 +602,7 @@ onMounted(async () => {
       <NModal
         :show="!!kuroSmsState"
         preset="dialog"
-        title="鸣潮短信验证"
+        title="短信验证"
         positive-text="确认登录"
         negative-text="取消"
         @positive-click="kuroSmsConfirm"
@@ -630,6 +672,25 @@ onMounted(async () => {
   align-items: center;
   gap: 10px;
   padding: 12px 0;
+}
+.login-method-tabs {
+  margin-top: 4px;
+}
+.login-method-form {
+  margin-top: 4px;
+}
+.service-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+}
+.service-tab-help {
+  width: 18px;
+  height: 18px;
+  margin-left: -2px;
+  padding: 0;
+  border-radius: 50%;
+  font-weight: 600;
 }
 .qr-img {
   width: 240px;
