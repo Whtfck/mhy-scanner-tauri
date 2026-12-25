@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod bili_sdk;
 pub mod config;
 pub mod crypto;

@@ -72,6 +72,13 @@ pub struct AppConfig {
     /// 抖音直播请求是否使用用户自备 Cookie（默认空，不硬编码）
     #[serde(default)]
     pub douyin_cookie: String,
+    /// 屏幕识别间隔（毫秒），越小越快、CPU 占用越高
+    #[serde(default = "default_screen_scan_interval_ms")]
+    pub screen_scan_interval_ms: u64,
+}
+
+fn default_screen_scan_interval_ms() -> u64 {
+    200
 }
 
 impl Default for AppConfig {
@@ -86,6 +93,7 @@ impl Default for AppConfig {
             allow_v6qbb_dispatch: false,
             bh3_dispatch: String::new(),
             douyin_cookie: String::new(),
+            screen_scan_interval_ms: default_screen_scan_interval_ms(),
         }
     }
 }

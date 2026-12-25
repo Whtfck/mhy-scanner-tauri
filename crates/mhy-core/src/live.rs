@@ -13,7 +13,14 @@ pub fn parse_room_id(input: &str) -> String {
         return s.to_string();
     }
     // live.douyin.com/123456 或 live.bilibili.com/123456?...
-    for host in ["live.douyin.com/", "live.bilibili.com/"] {
+    for host in [
+        "live.douyin.com/",
+        "douyin.com/follow/live/",
+        "douyin.com/live/",
+        "live.bilibili.com/",
+        "live_web_rid=",
+        "web_rid=",
+    ] {
         if let Some(rest) = s.split(host).nth(1) {
             let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !id.is_empty() {
@@ -182,9 +189,14 @@ async fn douyin_stream_url_from_page(
         .replace("&amp;", "&")
         .replace("\\/", "/");
     let mut urls: Vec<String> = Vec::new();
-    for part in normalized.split("https://") {
+    for (scheme, part) in normalized
+        .split("https://")
+        .skip(1)
+        .map(|part| ("https://", part))
+        .chain(normalized.split("http://").skip(1).map(|part| ("http://", part)))
+    {
         if let Some(end) = part.find(|c: char| c == '"' || c == '\\' || c.is_whitespace()) {
-            let candidate = format!("https://{}", &part[..end]);
+            let candidate = format!("{scheme}{}", &part[..end]);
             if candidate.contains(".flv") && !urls.contains(&candidate) {
                 urls.push(candidate);
             }
@@ -201,4 +213,19 @@ async fn douyin_stream_url_from_page(
         if u.contains("origin") { 0 } else if u.contains("_hd") { 1 } else { 2 }
     });
     Ok((LiveStatus::Normal, urls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_room_id;
+
+    #[test]
+    fn follow_live_room_id_wins_over_anchor_id() {
+        assert_eq!(
+            parse_room_id(
+                "https://www.douyin.com/follow/live/648778605394?anchor_id=7663559157177992241"
+            ),
+            "648778605394"
+        );
+    }
 }

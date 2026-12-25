@@ -7,3 +7,11 @@ src-tauri/gen/
 Config/
 app-icon.png
 src-tauri/icons/
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/app/build/
+android/build/
+android/local.properties
+*.apk

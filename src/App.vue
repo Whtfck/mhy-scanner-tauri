@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
 import {
   NAlert, NButton, NCard, NCollapse, NCollapseItem, NConfigProvider,
-  NDataTable, NDivider, NForm, NFormItem, NGrid, NGridItem, NInput,
+  NDataTable, NDivider, NForm, NFormItem, NGrid, NGridItem, NInput, NInputNumber,
   NGlobalStyle, NInputGroup, NModal, NPopover, NSelect, NSpace, NSwitch, NTabPane,
   NTabs, NTag, NText, darkTheme, useOsTheme, type DataTableColumns,
 } from "naive-ui";
@@ -18,7 +18,7 @@ interface Account {
 interface AppConfig {
   auto_exit: boolean; auto_login: boolean; auto_start: boolean;
   account: Account[]; last_account: number; num: number;
-  allow_v6qbb_dispatch: boolean; bh3_dispatch: string; douyin_cookie: string;
+  allow_v6qbb_dispatch: boolean; bh3_dispatch: string; douyin_cookie: string; screen_scan_interval_ms: number;
 }
 
 const osTheme = useOsTheme();
@@ -36,7 +36,7 @@ const themeOptions = [
 const config = ref<AppConfig>({
   auto_exit: false, auto_login: true, auto_start: false,
   account: [], last_account: 0, num: 0,
-  allow_v6qbb_dispatch: false, bh3_dispatch: "", douyin_cookie: "",
+  allow_v6qbb_dispatch: false, bh3_dispatch: "", douyin_cookie: "", screen_scan_interval_ms: 200,
 });
 const platform = ref<"douyin" | "bilibili">("douyin");
 const platformOptions = [
@@ -63,6 +63,16 @@ const qrImage = ref("");
 const status = ref("");
 const statusType = ref<"info" | "success" | "warning" | "error">("info");
 const confirmState = ref<{ game: string; gameId: number; ticket: string } | null>(null);
+const showTransfer = ref(false);
+const transferTab = ref<"export" | "import">("export");
+const exportPassword = ref("");
+const exportPassword2 = ref("");
+const importPassword = ref("");
+const importContent = ref("");
+const importFileName = ref("");
+const importReplace = ref(false);
+const importSettings = ref(true);
+const transferBusy = ref(false);
 
 const selectedAccount = computed(() =>
   selected.value >= 0 ? config.value.account[selected.value] : null);
@@ -117,7 +127,7 @@ async function save() {
   await invoke("save_config", { cfg: config.value });
 }
 function addAccount(acc: Account) {
-  if (config.value.account.some((a) => a.uid === acc.uid)) {
+  if (config.value.account.some((a) => a.uid === acc.uid && a.type === acc.type)) {
     setStatus("该账号已添加", "warning");
     return;
   }
@@ -127,6 +137,77 @@ function addAccount(acc: Account) {
   showAdd.value = false;
   setStatus("添加成功", "success");
 }
+async function exportAccounts() {
+  if (exportPassword.value.length < 8) {
+    setStatus("导出密码至少需要 8 个字符", "warning");
+    return;
+  }
+  if (exportPassword.value !== exportPassword2.value) {
+    setStatus("两次输入的导出密码不一致", "warning");
+    return;
+  }
+  transferBusy.value = true;
+  try {
+    const content = await invoke<string>("export_accounts", {
+      password: exportPassword.value,
+    });
+    const blob = new Blob([content], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const date = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `mhy-scanner-accounts-${date}.mhyscanner`;
+    a.click();
+    URL.revokeObjectURL(url);
+    exportPassword.value = "";
+    exportPassword2.value = "";
+    showTransfer.value = false;
+    setStatus("账号已导出，请妥善保管文件和密码", "success");
+    logEvent("导出跨端账号备份");
+  } catch (e) {
+    setStatus(String(e), "error");
+  } finally {
+    transferBusy.value = false;
+  }
+}
+async function chooseImportFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  importFileName.value = file.name;
+  importContent.value = await file.text();
+}
+async function importAccounts() {
+  if (!importContent.value) {
+    setStatus("请先选择备份或 PC 配置文件", "warning");
+    return;
+  }
+  transferBusy.value = true;
+  try {
+    const [added, updated, cfg] = await invoke<[number, number, AppConfig]>(
+      "import_accounts",
+      {
+        content: importContent.value,
+        password: importPassword.value,
+        replace: importReplace.value,
+        importSettings: importSettings.value,
+      },
+    );
+    config.value = cfg;
+    selected.value = cfg.last_account > 0 ? cfg.last_account - 1 : -1;
+    importPassword.value = "";
+    importContent.value = "";
+    importFileName.value = "";
+    showTransfer.value = false;
+    setStatus(`导入完成：新增 ${added} 个，更新 ${updated} 个`, "success");
+    logEvent(`导入跨端账号备份 added=${added} updated=${updated}`);
+  } catch (e) {
+    setStatus(String(e), "error");
+  } finally {
+    transferBusy.value = false;
+  }
+}
+
 async function startQrLogin() {
   qrImage.value = "";
   const [ticket, url] = await invoke<[string, string]>("create_qr_login");
@@ -373,6 +454,9 @@ onMounted(async () => {
             <NButton size="small" type="error" ghost :disabled="selected < 0" @click="logEvent('点击删除账号'); deleteSelected()">
               删除
             </NButton>
+            <NButton size="small" @click="logEvent('点击导入导出账号'); showTransfer = true">
+              导入 / 导出
+            </NButton>
           </NSpace>
         </template>
         <NDataTable
@@ -477,6 +561,21 @@ onMounted(async () => {
               </NFormItem>
               <NFormItem :show-feedback="false" style="margin-top: 12px">
                 <template #label>
+                  屏幕识别间隔
+                  <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                    两次屏幕识别之间的间隔（毫秒）。越小识别越快、CPU 占用越高；建议 100~500。</NPopover>
+                </template>
+                <NInputNumber
+                  v-model:value="config.screen_scan_interval_ms"
+                  :min="50"
+                  :max="5000"
+                  :step="50"
+                  @update:value="save"
+                />
+                <span style="margin-left: 8px">毫秒</span>
+              </NFormItem>
+              <NFormItem :show-feedback="false" style="margin-top: 12px">
+                <template #label>
                   B服 dispatch
                   <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
                     自备的崩坏3 B服 dispatch 字符串。填了就不会请求 v6qbb 接口。</NPopover>
@@ -558,6 +657,68 @@ onMounted(async () => {
       </NModal>
 
       <NModal
+        v-model:show="showTransfer"
+        preset="card"
+        title="跨端导入 / 导出账号"
+        style="width: 540px"
+        :mask-closable="false"
+      >
+        <NTabs v-model:value="transferTab" type="line" animated>
+          <NTabPane name="export" tab="导出到手机">
+            <NSpace vertical>
+              <NAlert type="info" :bordered="false">
+                导出文件使用密码加密（AES-256-GCM），可在安卓版直接导入。社区账号在新设备登录可能使旧设备失效，共享同一份登录信息可避免反复登录。
+              </NAlert>
+              <NInput
+                v-model:value="exportPassword"
+                type="password"
+                show-password-on="click"
+                placeholder="设置导出密码（至少 8 位）"
+              />
+              <NInput
+                v-model:value="exportPassword2"
+                type="password"
+                show-password-on="click"
+                placeholder="再次输入导出密码"
+                @keyup.enter="exportAccounts"
+              />
+              <NButton type="primary" block :loading="transferBusy" @click="exportAccounts">
+                导出加密备份
+              </NButton>
+            </NSpace>
+          </NTabPane>
+          <NTabPane name="import" tab="从手机 / PC 导入">
+            <NSpace vertical>
+              <label class="file-picker">
+                <input type="file" accept=".mhyscanner,.json,application/json" @change="chooseImportFile" />
+                <span>{{ importFileName || "选择 .mhyscanner 备份或 userinfo.json" }}</span>
+              </label>
+              <NInput
+                v-model:value="importPassword"
+                type="password"
+                show-password-on="click"
+                placeholder="备份密码（旧版明文配置可留空）"
+              />
+              <NSpace align="center" justify="space-between" class="setting-item">
+                <span>替换现有账号</span>
+                <NSwitch v-model:value="importReplace" />
+              </NSpace>
+              <NSpace align="center" justify="space-between" class="setting-item">
+                <span>同时导入设置</span>
+                <NSwitch v-model:value="importSettings" />
+              </NSpace>
+              <NText depth="3">
+                默认合并：同类型、同 UID 的账号会更新令牌，其他账号保留。
+              </NText>
+              <NButton type="primary" block :loading="transferBusy" @click="importAccounts">
+                开始导入
+              </NButton>
+            </NSpace>
+          </NTabPane>
+        </NTabs>
+      </NModal>
+
+      <NModal
         :show="!!kuroSmsState"
         preset="dialog"
         title="鸣潮短信验证"
@@ -621,6 +782,15 @@ onMounted(async () => {
   border: 1px solid rgba(128, 128, 128, 0.25);
   border-radius: 8px;
 }
+.file-picker {
+  display: block;
+  padding: 12px;
+  border: 1px dashed rgba(128, 128, 128, 0.45);
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: center;
+}
+.file-picker input { display: none; }
 .selected-line {
   margin-top: 10px;
 }

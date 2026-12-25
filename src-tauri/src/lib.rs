@@ -1,7 +1,7 @@
 mod screen;
 mod secure;
 
-use mhy_core::{bili_sdk, config, kuro_api, live, log, mhy_api, models, stream};
+use mhy_core::{backup, bili_sdk, config, kuro_api, live, log, mhy_api, models, stream};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,6 +32,46 @@ fn save_config(cfg: AppConfig) -> Result<(), String> {
         acc.access_key = secure::protect(&acc.access_key);
     }
     config::save(&stored).map_err(|e| e.to_string())
+}
+
+/// 导出跨端加密备份。get_config 已把 DPAPI 令牌解回明文，
+/// 再由用户口令加密，Android 端可直接导入。
+#[tauri::command]
+fn export_accounts(password: String) -> Result<String, String> {
+    let cfg = get_config();
+    if cfg.account.is_empty() {
+        return Err("没有可导出的账号".into());
+    }
+    log::log(&format!("导出账号备份 count={}", cfg.account.len()));
+    backup::encrypt_backup(&backup::payload_from_config(&cfg), &password)
+        .map_err(|e| e.to_string())
+}
+
+/// 导入跨端加密备份或旧版 PC userinfo.json。
+/// 返回 [新增数, 更新数, 导入后配置]，配置中的令牌为明文供前端使用，
+/// 落盘时仍走 save_config 的 DPAPI 加密。
+#[tauri::command]
+fn import_accounts(
+    content: String,
+    password: String,
+    replace: bool,
+    import_settings: bool,
+) -> Result<(usize, usize, AppConfig), String> {
+    let mut payload = backup::parse_import_allow_dpapi(&content, &password)
+        .map_err(|e| e.to_string())?;
+    for acc in &mut payload.accounts {
+        if acc.access_key.starts_with("dpapi:") {
+            acc.access_key = secure::unprotect(&acc.access_key);
+            if acc.access_key.is_empty() {
+                return Err("DPAPI 令牌解密失败：该配置不属于当前 Windows 用户，请在原电脑导出加密备份".into());
+            }
+        }
+    }
+    let mut cfg = get_config();
+    let (added, updated) = backup::apply_import(&mut cfg, payload, replace, import_settings);
+    save_config(cfg.clone())?;
+    log::log(&format!("导入账号备份 added={added} updated={updated} replace={replace}"));
+    Ok((added, updated, cfg))
 }
 
 /// 米游社扫码登录：创建二维码，返回 [ticket, url]
@@ -120,7 +160,8 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
                     break;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let interval = get_config().screen_scan_interval_ms.clamp(50, 5000);
+            std::thread::sleep(std::time::Duration::from_millis(interval));
         }
         scanning.store(false, Ordering::SeqCst);
     });
@@ -440,6 +481,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            export_accounts,
+            import_accounts,
             create_qr_login,
             poll_qr_login,
             cookie_login,
