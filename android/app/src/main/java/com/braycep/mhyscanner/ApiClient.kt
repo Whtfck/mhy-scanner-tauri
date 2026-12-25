@@ -54,14 +54,6 @@ class ApiClient(private val store: AccountStore) {
     private val noRedirectClient = client.newBuilder().followRedirects(false).build()
     private val deviceId: String get() = sharedDeviceId
 
-    companion object {
-        // 占用（ScannerService）与确认（ConfirmActivity）是不同 ApiClient 实例，
-        // device_id 和已占用结果必须进程内共享，否则确认时会重复 scan 同一 ticket，
-        // 被服务器判为已被使用。
-        private val sharedDeviceId: String = UUID.randomUUID().toString()
-        private val pendingPassportUrls = mutableMapOf<String, String>()
-    }
-
     /**
      * 二维码占用：识别瞬间立刻发 Panda scan（与原版一致），
      * 在账号匹配/手动确认/stoken 校验之前先把 ticket 占住。
@@ -864,6 +856,12 @@ class ApiClient(private val store: AccountStore) {
     }
 
     companion object {
+        // 占用（ScannerService）与确认（ConfirmActivity）是不同 ApiClient 实例，
+        // device_id 和已占用结果必须进程内共享，否则确认时会重复 scan 同一 ticket，
+        // 被服务器判为已被使用。
+        private val sharedDeviceId: String = UUID.randomUUID().toString()
+        private val pendingPassportUrls = mutableMapOf<String, String>()
+
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val FORM_MEDIA_TYPE =
             "application/x-www-form-urlencoded; charset=utf-8".toMediaType()
