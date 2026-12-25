@@ -94,7 +94,11 @@ jobs:
             src-tauri/target/release/bundle/deb/*.deb \
             src-tauri/target/release/bundle/appimage/*.AppImage \
             src-tauri/target/release/bundle/dmg/*.dmg; do
-            cp "$f" dist-release/
+            # 裸 exe 只在 Windows 上存在，nullglob 只展开通配符，
+            # 字面路径不存在时 cp 会让整个 step 失败（Linux/macOS）
+            if [ -f "$f" ]; then
+              cp "$f" dist-release/
+            fi
           done
           if [ "${{ matrix.name }}" = "linux" ] && [ -f src-tauri/target/release/mhy-scanner-tauri ]; then
             cp src-tauri/target/release/mhy-scanner-tauri dist-release/mhy-scanner-tauri-linux-x86_64
