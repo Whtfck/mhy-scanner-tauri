@@ -52,7 +52,64 @@ class ApiClient(private val store: AccountStore) {
         .followRedirects(true)
         .build()
     private val noRedirectClient = client.newBuilder().followRedirects(false).build()
-    private val deviceId: String = UUID.randomUUID().toString()
+    private val deviceId: String get() = sharedDeviceId
+
+    companion object {
+        // 占用（ScannerService）与确认（ConfirmActivity）是不同 ApiClient 实例，
+        // device_id 和已占用结果必须进程内共享，否则确认时会重复 scan 同一 ticket，
+        // 被服务器判为已被使用。
+        private val sharedDeviceId: String = UUID.randomUUID().toString()
+        private val pendingPassportUrls = mutableMapOf<String, String>()
+    }
+
+    /**
+     * 二维码占用：识别瞬间立刻发 Panda scan（与原版一致），
+     * 在账号匹配/手动确认/stoken 校验之前先把 ticket 占住。
+     * 返回 (是否已占用, 失败原因)；鸣潮无此接口，返回 (false, "")。
+     */
+    suspend fun occupyQr(qr: GameQr): Pair<Boolean, String> = io {
+        val scanUrl = when (qr.gameId) {
+            1 -> "https://api-sdk.mihoyo.com/bh3_cn/combo/panda/qrcode/scan"
+            4 -> "https://api-sdk.mihoyo.com/hk4e_cn/combo/panda/qrcode/scan"
+            8 -> "https://api-sdk.mihoyo.com/hkrpg_cn/combo/panda/qrcode/scan"
+            12 -> "https://api-sdk.mihoyo.com/nap_cn/combo/panda/qrcode/scan"
+            else -> return@io false to ""
+        }
+        val started = System.currentTimeMillis()
+        AppLogger.log("二维码占用开始 game=${qr.gameName} ticket=${qr.ticket}")
+        val panda = postJson(
+            scanUrl,
+            JSONObject()
+                .put("passport_app_id", "bll8iq97cem8")
+                .put("ticket", qr.ticket)
+                .put("app_id", qr.gameId)
+                .put("device", deviceId)
+                .put("ts", System.currentTimeMillis() / 1000),
+            mapOf(
+                "x-rpc-app_id" to "bll8iq97cem8",
+                "x-rpc-device_id" to deviceId
+            )
+        )
+        val elapsed = System.currentTimeMillis() - started
+        if (panda.optInt("retcode") != 0) {
+            val msg = "二维码占用失败 retcode=${panda.optInt("retcode")} " +
+                "message=${panda.optString("message")}"
+            AppLogger.log("$msg 耗时=${elapsed}ms")
+            return@io false to msg
+        }
+        val passportUrl = panda.optJSONObject("data")?.optString("passport_qr_url").orEmpty()
+        if (passportUrl.isBlank()) {
+            val msg = "二维码占用失败：服务器未返回 passport_qr_url"
+            AppLogger.log(msg)
+            return@io false to msg
+        }
+        synchronized(pendingPassportUrls) { pendingPassportUrls[qr.ticket] = passportUrl }
+        AppLogger.log("二维码占用成功 game=${qr.gameName} 耗时=${elapsed}ms")
+        true to ""
+    }
+
+    private fun takePendingPassportUrl(ticket: String): String? =
+        synchronized(pendingPassportUrls) { pendingPassportUrls.remove(ticket) }
 
     // ---------- 米哈游官服 ----------
 
@@ -108,50 +165,41 @@ class ApiClient(private val store: AccountStore) {
             .orEmpty()
     }
 
-    private fun checkStoken(account: Account): Boolean {
-        val request = Request.Builder()
-            .url("https://api-takumi.mihoyo.com/auth/api/getActionTicketBySToken?action_type=game_role")
-            .header(
-                "Cookie",
-                "stuid=${account.uid};stoken=${account.accessKey};mid=${account.mid}"
-            )
-            .build()
-        return runCatching {
-            client.newCall(request).execute().use { response ->
-                response.isSuccessful &&
-                    JSONObject(response.body?.string().orEmpty()).optInt("retcode") == 0
-            }
-        }.getOrDefault(false)
-    }
-
     private fun confirmOfficial(account: Account, qr: GameQr): ConfirmResult {
-        if (!checkStoken(account)) {
-            return ConfirmResult(false, -1, "登录状态失效，请重新导入或添加账号")
-        }
-        val scanUrl = when (qr.gameId) {
-            1 -> "https://api-sdk.mihoyo.com/bh3_cn/combo/panda/qrcode/scan"
-            4 -> "https://api-sdk.mihoyo.com/hk4e_cn/combo/panda/qrcode/scan"
-            8 -> "https://api-sdk.mihoyo.com/hkrpg_cn/combo/panda/qrcode/scan"
-            12 -> "https://api-sdk.mihoyo.com/nap_cn/combo/panda/qrcode/scan"
-            else -> return ConfirmResult(false, -1, "未知游戏")
-        }
-        val panda = postJson(
-            scanUrl,
-            JSONObject()
-                .put("passport_app_id", "bll8iq97cem8")
-                .put("ticket", qr.ticket)
-                .put("app_id", qr.gameId)
-                .put("device", deviceId)
-                .put("ts", System.currentTimeMillis() / 1000),
-            mapOf(
-                "x-rpc-app_id" to "bll8iq97cem8",
-                "x-rpc-device_id" to deviceId
+        // 优先用识别瞬间已占用的结果，不重复 scan；不再在占用前校验 stoken，
+        // 那次额外请求正是把 ticket 让给别人的窗口，stoken 失效会在 passport scan 报错。
+        val passportUrl = takePendingPassportUrl(qr.ticket)?.also {
+            AppLogger.log("确认登录：使用已占用的二维码，不重复 scan")
+        } ?: run {
+            val scanUrl = when (qr.gameId) {
+                1 -> "https://api-sdk.mihoyo.com/bh3_cn/combo/panda/qrcode/scan"
+                4 -> "https://api-sdk.mihoyo.com/hk4e_cn/combo/panda/qrcode/scan"
+                8 -> "https://api-sdk.mihoyo.com/hkrpg_cn/combo/panda/qrcode/scan"
+                12 -> "https://api-sdk.mihoyo.com/nap_cn/combo/panda/qrcode/scan"
+                else -> return ConfirmResult(false, -1, "未知游戏")
+            }
+            val panda = postJson(
+                scanUrl,
+                JSONObject()
+                    .put("passport_app_id", "bll8iq97cem8")
+                    .put("ticket", qr.ticket)
+                    .put("app_id", qr.gameId)
+                    .put("device", deviceId)
+                    .put("ts", System.currentTimeMillis() / 1000),
+                mapOf(
+                    "x-rpc-app_id" to "bll8iq97cem8",
+                    "x-rpc-device_id" to deviceId
+                )
             )
-        )
-        if (panda.optInt("retcode") != 0) {
-            return ConfirmResult(false, panda.optInt("retcode"), "Panda scan 失败：$panda")
+            if (panda.optInt("retcode") != 0) {
+                return ConfirmResult(
+                    false, panda.optInt("retcode"),
+                    "二维码占用失败 retcode=${panda.optInt("retcode")} " +
+                        "message=${panda.optString("message")}"
+                )
+            }
+            panda.optJSONObject("data")?.optString("passport_qr_url").orEmpty()
         }
-        val passportUrl = panda.optJSONObject("data")?.optString("passport_qr_url").orEmpty()
         val ticket = extractParam(passportUrl, "tk=")
         val tokenTypes = extractParam(passportUrl, "token_types=")
         for (confirm in listOf(false, true)) {
@@ -175,7 +223,8 @@ class ApiClient(private val store: AccountStore) {
                 return ConfirmResult(
                     false,
                     json.optInt("retcode"),
-                    if (confirm) "确认登录失败" else "扫码登录失败"
+                    (if (confirm) "确认登录失败" else "扫码登录失败") +
+                        " retcode=${json.optInt("retcode")} message=${json.optString("message")}"
                 )
             }
         }
@@ -244,16 +293,24 @@ class ApiClient(private val store: AccountStore) {
                 "未配置 B服 dispatch，且未允许请求 api.v6qbb.cloud（设置中可开启）"
             )
         }
-        val scan = postJson(
-            "https://api-sdk.mihoyo.com/bh3_cn/combo/panda/qrcode/scan",
-            JSONObject()
-                .put("app_id", "1")
-                .put("device", "0000000000000000")
-                .put("ticket", qr.ticket)
-                .put("ts", System.currentTimeMillis() / 1000)
-        )
-        if (scan.optInt("retcode") != 0) {
-            return ConfirmResult(false, scan.optInt("retcode"), "B服扫码检查失败")
+        if (takePendingPassportUrl(qr.ticket) != null) {
+            AppLogger.log("B服确认：二维码已占用，跳过重复 scanCheck")
+        } else {
+            val scan = postJson(
+                "https://api-sdk.mihoyo.com/bh3_cn/combo/panda/qrcode/scan",
+                JSONObject()
+                    .put("app_id", "1")
+                    .put("device", "0000000000000000")
+                    .put("ticket", qr.ticket)
+                    .put("ts", System.currentTimeMillis() / 1000)
+            )
+            if (scan.optInt("retcode") != 0) {
+                return ConfirmResult(
+                    false, scan.optInt("retcode"),
+                    "B服扫码检查失败 retcode=${scan.optInt("retcode")} " +
+                        "message=${scan.optString("message")}"
+                )
+            }
         }
         val externalBody = JSONObject()
             .put("device", "0000000000000000")

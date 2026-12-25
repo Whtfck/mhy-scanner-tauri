@@ -62,7 +62,7 @@ const cookieText = ref("");
 const qrImage = ref("");
 const status = ref("");
 const statusType = ref<"info" | "success" | "warning" | "error">("info");
-const confirmState = ref<{ game: string; gameId: number; ticket: string } | null>(null);
+const confirmState = ref<{ game: string; gameId: number; ticket: string; occupied?: boolean; occupyError?: string } | null>(null);
 const showTransfer = ref(false);
 const transferTab = ref<"export" | "import">("export");
 const exportPassword = ref("");
@@ -396,13 +396,18 @@ async function kuroSmsConfirm() {
 
 onMounted(async () => {
   await load();
-  await listen<{ game: string; gameId: number; ticket: string }>(
+  await listen<{ game: string; gameId: number; ticket: string; occupied?: boolean; occupyError?: string }>(
     "qr-found",
     async (event) => {
       screenScanning.value = false;
       liveScanning.value = false;
       invoke("stop_scan").catch(() => {});
       confirmState.value = event.payload;
+      if (event.payload.occupyError) {
+        setStatus(event.payload.occupyError, "error");
+      } else if (event.payload.occupied) {
+        setStatus(`已占用${event.payload.game}二维码，正在确认…`, "info");
+      }
       if (config.value.auto_login) await doConfirm();
     },
   );

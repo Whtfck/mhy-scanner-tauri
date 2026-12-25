@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::crypto::{ds_sign, hmac_sha256_hex, rsa_encrypt_base64, MIHOYO_PUBLIC_KEY};
 use crate::models::{GameType, GeetestData, ServerType};
 
+#[derive(Clone)]
 pub struct MhyApi {
     client: Client,
     device_id: String,
@@ -116,7 +117,7 @@ impl MhyApi {
             .json()
             .await?;
         if j["retcode"].as_i64() != Some(0) {
-            return Err(anyhow!("panda scan failed: {j}"));
+            return Err(anyhow!("二维码占用失败 retcode={} message={}", j["retcode"], j["message"].as_str().unwrap_or("")));
         }
         Ok(j["data"]["passport_qr_url"].as_str().unwrap_or_default().into())
     }
@@ -128,7 +129,7 @@ impl MhyApi {
         mid: &str,
         passport_url: &str,
         confirm: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let tk = extract_param(passport_url, "tk=");
         let token_types = extract_param(passport_url, "token_types=");
         let url = if confirm {
@@ -147,7 +148,16 @@ impl MhyApi {
             .await?
             .json()
             .await?;
-        Ok(j["retcode"].as_i64() == Some(0))
+        if j["retcode"].as_i64() == Some(0) {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "{}失败 retcode={} message={}",
+                if confirm { "确认登录" } else { "扫码登录" },
+                j["retcode"],
+                j["message"].as_str().unwrap_or("")
+            ))
+        }
     }
 
     /// 短信发码（原版 CreateLoginCaptcha）；返回 (retcode, 极验数据)

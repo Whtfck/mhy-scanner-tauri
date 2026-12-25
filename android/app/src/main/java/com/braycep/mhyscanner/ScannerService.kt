@@ -348,30 +348,44 @@ class ScannerService : Service() {
         setOverlayResult("◌ 识别成功，确认中…", Ui.warning)
         ensureForeground()
 
-        val account = QrParser.accountForGame(
-            store.accounts,
-            store.selectedKey,
-            qr.gameId
-        )
-        if (account == null) {
-            handlingQr.set(false)
-            val message = "识别到${qr.gameName}二维码，但没有对应账号，请先导入或添加"
-            updateState(status = message)
-            setOverlayResult("✕ 没有对应账号", Ui.danger)
-            notifyUser("没有对应账号", message, openMain = true)
-            finishWithOverlayDelay()
-            return
-        }
-        AppLogger.log("自动匹配账号 ${account.name}（${account.type}）登录${qr.gameName}")
-        if (!store.settings.autoLogin) {
-            handlingQr.set(false)
-            updateState(status = "等待确认登录${qr.gameName}")
-            setOverlayResult("⚠ 等待确认登录", Ui.warning)
-            openConfirm(account, qr, smsMode = false)
-            finishWithOverlayDelay()
-            return
-        }
+        // 先占用二维码，再做账号匹配/手动确认：确认再慢，ticket 也已经是我们的。
         scope.launch {
+            val (occupied, occupyError) = runCatching { api.occupyQr(qr) }
+                .getOrElse { false to "二维码占用异常：${it.message}" }
+            if (occupyError.isNotBlank()) {
+                updateState(status = occupyError)
+                setOverlayResult("✕ 占用失败", Ui.danger)
+                notifyUser("二维码占用失败", occupyError)
+                handlingQr.set(false)
+                finishWithOverlayDelay()
+                return@launch
+            }
+            if (occupied) {
+                setOverlayResult("◌ 已占用，确认中…", Ui.warning)
+            }
+            val account = QrParser.accountForGame(
+                store.accounts,
+                store.selectedKey,
+                qr.gameId
+            )
+            if (account == null) {
+                handlingQr.set(false)
+                val message = "识别到${qr.gameName}二维码，但没有对应账号，请先导入或添加"
+                updateState(status = message)
+                setOverlayResult("✕ 没有对应账号", Ui.danger)
+                notifyUser("没有对应账号", message, openMain = true)
+                finishWithOverlayDelay()
+                return@launch
+            }
+            AppLogger.log("自动匹配账号 ${account.name}（${account.type}）登录${qr.gameName}")
+            if (!store.settings.autoLogin) {
+                handlingQr.set(false)
+                updateState(status = "等待确认登录${qr.gameName}")
+                setOverlayResult("⚠ 等待确认登录", Ui.warning)
+                openConfirm(account, qr, smsMode = false)
+                finishWithOverlayDelay()
+                return@launch
+            }
             try {
                 val result = api.confirm(account, qr, autoLogin = true)
                 when {

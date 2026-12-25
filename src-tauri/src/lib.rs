@@ -14,6 +14,66 @@ struct AppState {
     screen_scanning: Arc<AtomicBool>,
     live_scanning: Arc<AtomicBool>,
     last_ticket: Arc<std::sync::Mutex<String>>,
+    /// 识别瞬间已占用（Panda scan 成功）的二维码，确认时直接用，
+    /// 不再重复 scan——重复 scan 同一 ticket 会被服务器判为已被使用。
+    pending_qr: Arc<std::sync::Mutex<Option<PendingQr>>>,
+}
+
+struct PendingQr {
+    ticket: String,
+    passport_url: String,
+}
+
+/// 二维码占用：识别到官服二维码的瞬间立刻发 Panda scan（与原版一致），
+/// 在弹窗/账号匹配/stoken 校验之前先把 ticket 占住，避免直播等场景被别人先扫。
+/// 返回 (是否已占用, 失败原因)。鸣潮无此接口，返回 (false, "")。
+fn occupy_qr(
+    api: &mhy_api::MhyApi,
+    pending: &Arc<std::sync::Mutex<Option<PendingQr>>>,
+    game: models::GameType,
+    ticket: &str,
+) -> (bool, String) {
+    if game.scan_url().is_none() {
+        return (false, String::new());
+    }
+    let started = std::time::Instant::now();
+    log::log(&format!("二维码占用开始 game={} ticket={ticket}", game.label()));
+    match tauri::async_runtime::block_on(api.panda_scan(game, ticket)) {
+        Ok(passport_url) if !passport_url.is_empty() => {
+            log::log(&format!(
+                "二维码占用成功 game={} 耗时={}ms",
+                game.label(),
+                started.elapsed().as_millis()
+            ));
+            *pending.lock().unwrap() = Some(PendingQr {
+                ticket: ticket.to_string(),
+                passport_url,
+            });
+            (true, String::new())
+        }
+        Ok(_) => {
+            let msg = "二维码占用失败：服务器未返回 passport_qr_url".to_string();
+            log::log(&msg);
+            (false, msg)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            log::log(&format!("{msg} 耗时={}ms", started.elapsed().as_millis()));
+            (false, msg)
+        }
+    }
+}
+
+/// 取出已占用的 passport_url（ticket 必须匹配）；没有则 None，确认时再补占用。
+fn take_pending(
+    pending: &Arc<std::sync::Mutex<Option<PendingQr>>>,
+    ticket: &str,
+) -> Option<String> {
+    let mut slot = pending.lock().unwrap();
+    match slot.as_ref() {
+        Some(p) if p.ticket == ticket => slot.take().map(|p| p.passport_url),
+        _ => None,
+    }
 }
 
 #[tauri::command]
@@ -140,6 +200,8 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
     }
     let scanning = state.screen_scanning.clone();
     let last_ticket = state.last_ticket.clone();
+    let api = state.api.clone();
+    let pending_qr = state.pending_qr.clone();
     std::thread::spawn(move || {
         while scanning.load(Ordering::SeqCst) {
             if let Some((game, ticket)) = screen::scan_screen_once() {
@@ -148,13 +210,17 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
                     if *last == ticket { false } else { *last = ticket.clone(); true }
                 };
                 if fresh {
-                    log::log(&format!("二维码识别成功 game={} ticket={ticket}", game.label()));
+                    log::log(&format!("屏幕二维码识别成功 game={} ticket={ticket}", game.label()));
+                    // 先占用再通知前端：弹窗/确认再慢，ticket 也已经是我们的
+                    let (occupied, occupy_error) = occupy_qr(&api, &pending_qr, game, &ticket);
                     let _ = app.emit(
                         "qr-found",
                         serde_json::json!({
                             "game": game.label(),
                             "gameId": game as i64,
                             "ticket": ticket,
+                            "occupied": occupied,
+                            "occupyError": occupy_error,
                         }),
                     );
                     break;
@@ -201,31 +267,31 @@ async fn confirm_login(
         12 => models::GameType::ZenlessZoneZero,
         _ => return Err("未知游戏".into()),
     };
-    if !state
-        .api
-        .check_stoken_valid(&account.access_key, &account.mid, &account.uid)
-        .await
-    {
-        return Err("登录状态失效，请重新添加账号".into());
-    }
-    let passport_url = state
-        .api
-        .panda_scan(game, &ticket)
-        .await
-        .map_err(|e| e.to_string())?;
-    if !state
+    // 优先用识别瞬间已占用的结果；没有（占用失败/旧流程）才在这里补占用。
+    // 不再在占用前校验 stoken——那次额外请求正是把 ticket 让给别人的窗口，
+    // stoken 失效会在下面的 passport scan 直接报错。
+    let passport_url = match take_pending(&state.pending_qr, &ticket) {
+        Some(url) => {
+            log::log("确认登录：使用已占用的二维码，不重复 scan");
+            url
+        }
+        None => state
+            .api
+            .panda_scan(game, &ticket)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    state
         .api
         .qr_login_step(&account.access_key, &account.mid, &passport_url, false)
         .await
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(false);
-    }
+        .map_err(|e| e.to_string())?;
     state
         .api
         .qr_login_step(&account.access_key, &account.mid, &passport_url, true)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 
@@ -305,6 +371,8 @@ async fn start_live_scan(
     }
     let scanning = state.live_scanning.clone();
     let last_ticket = state.last_ticket.clone();
+    let api = state.api.clone();
+    let pending_qr = state.pending_qr.clone();
     std::thread::spawn(move || {
         let mut result = Ok((false, 0u64));
         for (i, url) in urls.iter().enumerate() {
@@ -317,11 +385,13 @@ async fn start_live_scan(
                     if *last == ticket { false } else { *last = ticket.clone(); true }
                 };
                 if fresh {
-                    log::log(&format!("二维码识别成功 game={} ticket={ticket}", game.label()));
+                    log::log(&format!("直播二维码识别成功 game={} ticket={ticket}", game.label()));
+                    let (occupied, occupy_error) = occupy_qr(&api, &pending_qr, game, &ticket);
                     let _ = app.emit(
                         "qr-found",
                         serde_json::json!({
-                            "game": game.label(), "gameId": game as i64, "ticket": ticket
+                            "game": game.label(), "gameId": game as i64, "ticket": ticket,
+                            "occupied": occupied, "occupyError": occupy_error
                         }),
                     );
                     return false;
@@ -370,7 +440,9 @@ async fn confirm_bh3_bili(
     } else {
         return Err("未配置 B服 dispatch，且未允许请求 api.v6qbb.cloud（设置中可开启）".into());
     };
-    if !state
+    if take_pending(&state.pending_qr, &ticket).is_some() {
+        log::log("B服确认：二维码已占用，跳过重复 scanCheck");
+    } else if !state
         .api
         .bh3_bili_scan_check(&ticket)
         .await
@@ -477,6 +549,7 @@ pub fn run() {
             screen_scanning: Arc::new(AtomicBool::new(false)),
             live_scanning: Arc::new(AtomicBool::new(false)),
             last_ticket: Arc::new(std::sync::Mutex::new(String::new())),
+            pending_qr: Arc::new(std::sync::Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
