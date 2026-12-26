@@ -75,10 +75,17 @@ pub struct AppConfig {
     /// 屏幕识别间隔（毫秒），越小越快、CPU 占用越高
     #[serde(default = "default_screen_scan_interval_ms")]
     pub screen_scan_interval_ms: u64,
+    /// 直播识别抽帧帧率（fps，1~30），越高采样等待越短、CPU 占用越高
+    #[serde(default = "default_live_scan_fps")]
+    pub live_scan_fps: u64,
 }
 
 fn default_screen_scan_interval_ms() -> u64 {
     200
+}
+
+fn default_live_scan_fps() -> u64 {
+    5
 }
 
 impl Default for AppConfig {
@@ -94,6 +101,7 @@ impl Default for AppConfig {
             bh3_dispatch: String::new(),
             douyin_cookie: String::new(),
             screen_scan_interval_ms: default_screen_scan_interval_ms(),
+            live_scan_fps: default_live_scan_fps(),
         }
     }
 }

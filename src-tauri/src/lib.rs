@@ -226,7 +226,7 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
                     break;
                 }
             }
-            let interval = get_config().screen_scan_interval_ms.clamp(50, 5000);
+            let interval = get_config().screen_scan_interval_ms.clamp(10, 5000);
             std::thread::sleep(std::time::Duration::from_millis(interval));
         }
         scanning.store(false, Ordering::SeqCst);
@@ -378,7 +378,7 @@ async fn start_live_scan(
         for (i, url) in urls.iter().enumerate() {
             if !scanning.load(Ordering::SeqCst) { break; }
             log::log(&format!("尝试拉流地址 {}/{}", i + 1, urls.len()));
-            result = stream::run_ffmpeg_stream(url, scanning.clone(), |frame, w, h| {
+            result = stream::run_ffmpeg_stream(url, get_config().live_scan_fps, scanning.clone(), |frame, w, h| {
             if let Some((game, ticket)) = screen::decode_bgr_frame(frame, w, h) {
                 let fresh = {
                     let mut last = last_ticket.lock().unwrap();

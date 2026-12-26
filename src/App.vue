@@ -18,7 +18,7 @@ interface Account {
 interface AppConfig {
   auto_exit: boolean; auto_login: boolean; auto_start: boolean;
   account: Account[]; last_account: number; num: number;
-  allow_v6qbb_dispatch: boolean; bh3_dispatch: string; douyin_cookie: string; screen_scan_interval_ms: number;
+  allow_v6qbb_dispatch: boolean; bh3_dispatch: string; douyin_cookie: string; screen_scan_interval_ms: number; live_scan_fps: number;
 }
 
 const osTheme = useOsTheme();
@@ -36,7 +36,7 @@ const themeOptions = [
 const config = ref<AppConfig>({
   auto_exit: false, auto_login: true, auto_start: false,
   account: [], last_account: 0, num: 0,
-  allow_v6qbb_dispatch: false, bh3_dispatch: "", douyin_cookie: "", screen_scan_interval_ms: 200,
+  allow_v6qbb_dispatch: false, bh3_dispatch: "", douyin_cookie: "", screen_scan_interval_ms: 200, live_scan_fps: 5,
 });
 const platform = ref<"douyin" | "bilibili">("douyin");
 const platformOptions = [
@@ -568,16 +568,31 @@ onMounted(async () => {
                 <template #label>
                   屏幕识别间隔
                   <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
-                    两次屏幕识别之间的间隔（毫秒）。越小识别越快、CPU 占用越高；建议 100~500。</NPopover>
+                    两次屏幕识别之间的间隔（毫秒），最低 10。越小采样等待越短，但截图+解码更频繁，CPU 占用明显升高；10~50 仅建议抢码时短时使用，日常建议 100~500。</NPopover>
                 </template>
                 <NInputNumber
                   v-model:value="config.screen_scan_interval_ms"
-                  :min="50"
+                  :min="10"
                   :max="5000"
-                  :step="50"
+                  :step="10"
                   @update:value="save"
                 />
                 <span style="margin-left: 8px">毫秒</span>
+              </NFormItem>
+              <NFormItem :show-feedback="false" style="margin-top: 12px">
+                <template #label>
+                  直播识别帧率
+                  <NPopover trigger="click"><template #trigger><NButton text size="tiny">?</NButton></template>
+                    直播拉流后每秒抽取并识别的帧数，最高 30。越高采样等待越短（5fps 平均等 100ms，30fps 平均等 17ms），但每帧都要解码识别，CPU 占用随帧率近似线性升高；建议 5~10，抢热门直播间可短时开到 30。</NPopover>
+                </template>
+                <NInputNumber
+                  v-model:value="config.live_scan_fps"
+                  :min="1"
+                  :max="30"
+                  :step="1"
+                  @update:value="save"
+                />
+                <span style="margin-left: 8px">fps</span>
               </NFormItem>
               <NFormItem :show-feedback="false" style="margin-top: 12px">
                 <template #label>

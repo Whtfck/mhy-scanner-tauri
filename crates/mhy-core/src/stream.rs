@@ -15,6 +15,7 @@ pub const FRAME_HEIGHT: u32 = 720;
 
 pub fn run_ffmpeg_stream<F>(
     url: &str,
+    fps: u64,
     running: Arc<AtomicBool>,
     mut on_frame: F,
 ) -> Result<(bool, u64)>
@@ -43,7 +44,7 @@ where
             "-headers", "Referer: https://live.douyin.com/\r\n",
             "-i", url,
             "-an",
-            "-vf", &format!("fps=5,scale={FRAME_WIDTH}:{FRAME_HEIGHT}"),
+            "-vf", &format!("fps={},scale={FRAME_WIDTH}:{FRAME_HEIGHT}", fps.clamp(1, 30)),
             "-f", "rawvideo",
             "-pix_fmt", "bgr24",
             "pipe:1",

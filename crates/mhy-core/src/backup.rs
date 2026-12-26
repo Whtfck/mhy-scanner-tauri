@@ -45,10 +45,16 @@ pub struct BackupSettings {
     pub douyin_cookie: String,
     #[serde(default = "default_screen_scan_interval_ms")]
     pub screen_scan_interval_ms: u64,
+    #[serde(default = "default_live_scan_fps")]
+    pub live_scan_fps: u64,
 }
 
 fn default_screen_scan_interval_ms() -> u64 {
     200
+}
+
+fn default_live_scan_fps() -> u64 {
+    5
 }
 
 impl Default for BackupSettings {
@@ -60,6 +66,7 @@ impl Default for BackupSettings {
             bh3_dispatch: String::new(),
             douyin_cookie: String::new(),
             screen_scan_interval_ms: default_screen_scan_interval_ms(),
+            live_scan_fps: default_live_scan_fps(),
         }
     }
 }
@@ -128,6 +135,7 @@ pub fn payload_from_config(cfg: &AppConfig) -> BackupPayload {
             bh3_dispatch: cfg.bh3_dispatch.clone(),
             douyin_cookie: cfg.douyin_cookie.clone(),
             screen_scan_interval_ms: cfg.screen_scan_interval_ms,
+            live_scan_fps: cfg.live_scan_fps,
         },
         selected_type: selected.map(|a| a.account_type.clone()).unwrap_or_default(),
         selected_uid: selected.map(|a| a.uid.clone()).unwrap_or_default(),
@@ -267,7 +275,8 @@ pub fn apply_import(
         cfg.allow_v6qbb_dispatch = payload.settings.allow_v6qbb_dispatch;
         cfg.bh3_dispatch = payload.settings.bh3_dispatch;
         cfg.douyin_cookie = payload.settings.douyin_cookie;
-        cfg.screen_scan_interval_ms = payload.settings.screen_scan_interval_ms.clamp(50, 5000);
+        cfg.screen_scan_interval_ms = payload.settings.screen_scan_interval_ms.clamp(10, 5000);
+        cfg.live_scan_fps = payload.settings.live_scan_fps.clamp(1, 30);
     }
     cfg.num = cfg.account.len();
     if let Some(index) = cfg.account.iter().position(|a| {
