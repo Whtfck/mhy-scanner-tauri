@@ -33,34 +33,123 @@ data class Account(
     }
 }
 
+data class LiveRowCfg(
+    var url: String = "",
+    /** 账号 key（type\u0000uid）；JSON 中写成 PC 兼容的 type|uid */
+    var accountKey: String = ""
+)
+
 data class AppSettings(
     var autoLogin: Boolean = true,
+    // 仅为旧备份兼容保留，界面不再提供自动退出/开机自启
     var autoExit: Boolean = false,
     var allowV6qbbDispatch: Boolean = false,
     var bh3Dispatch: String = "",
     var douyinCookie: String = "",
-    var screenScanIntervalMs: Long = 220
+    var screenScanIntervalMs: Long = 220,
+    var logEnabled: Boolean = true,
+    /** 每游戏默认账号：游戏名 -> 账号 key（type\u0000uid），每游戏至多一个 */
+    var defaultAccounts: MutableMap<String, String> = mutableMapOf(),
+    /** 直播识别行（地址+账号），重启恢复 */
+    var liveRows: MutableList<LiveRowCfg> = mutableListOf(),
+    /** 屏幕扫码所选账号 key，空=按游戏用默认账号 */
+    var screenAccountKey: String = ""
 ) {
-    fun toJson(): JSONObject = JSONObject()
-        .put("auto_login", autoLogin)
-        .put("auto_exit", autoExit)
-        .put("allow_v6qbb_dispatch", allowV6qbbDispatch)
-        .put("bh3_dispatch", bh3Dispatch)
-        .put("douyin_cookie", douyinCookie)
-        .put("screen_scan_interval_ms", screenScanIntervalMs)
+    fun toJson(): JSONObject {
+        val defaults = JSONObject()
+        defaultAccounts.forEach { (game, key) -> defaults.put(game, keyToPipe(key)) }
+        val rows = JSONArray()
+        liveRows.forEach {
+            rows.put(JSONObject().put("url", it.url).put("account_key", keyToPipe(it.accountKey)))
+        }
+        return JSONObject()
+            .put("auto_login", autoLogin)
+            .put("auto_exit", autoExit)
+            .put("allow_v6qbb_dispatch", allowV6qbbDispatch)
+            .put("bh3_dispatch", bh3Dispatch)
+            .put("douyin_cookie", douyinCookie)
+            .put("screen_scan_interval_ms", screenScanIntervalMs)
+            .put("log_enabled", logEnabled)
+            .put("default_accounts", defaults)
+            .put("live_rows", rows)
+            .put("screen_account_key", keyToPipe(screenAccountKey))
+    }
 
     companion object {
+        fun keyToPipe(key: String): String = key.replace('\u0000', '|')
+        fun pipeToKey(value: String): String =
+            if (value.contains('\u0000')) value else value.replaceFirst('|', '\u0000')
+
         fun fromJson(json: JSONObject?): AppSettings {
             if (json == null) return AppSettings()
+            val defaults = mutableMapOf<String, String>()
+            json.optJSONObject("default_accounts")?.let { obj ->
+                obj.keys().forEach { game ->
+                    val v = obj.optString(game)
+                    if (v.isNotBlank()) defaults[game] = pipeToKey(v)
+                }
+            }
+            val rows = mutableListOf<LiveRowCfg>()
+            json.optJSONArray("live_rows")?.let { array ->
+                for (i in 0 until array.length()) {
+                    array.optJSONObject(i)?.let {
+                        rows += LiveRowCfg(
+                            url = it.optString("url"),
+                            accountKey = pipeToKey(it.optString("account_key"))
+                        )
+                    }
+                }
+            }
             return AppSettings(
                 autoLogin = json.optBoolean("auto_login", true),
                 autoExit = json.optBoolean("auto_exit", false),
                 allowV6qbbDispatch = json.optBoolean("allow_v6qbb_dispatch", false),
                 bh3Dispatch = json.optString("bh3_dispatch"),
                 douyinCookie = json.optString("douyin_cookie"),
-                screenScanIntervalMs = json.optLong("screen_scan_interval_ms", 220).coerceIn(50, 5000)
+                screenScanIntervalMs = json.optLong("screen_scan_interval_ms", 220).coerceIn(10, 5000),
+                logEnabled = json.optBoolean("log_enabled", true),
+                defaultAccounts = defaults,
+                liveRows = rows,
+                screenAccountKey = pipeToKey(json.optString("screen_account_key"))
             )
         }
+    }
+}
+
+object Games {
+    val all: List<Pair<Int, String>> = listOf(
+        1 to "崩坏3", 4 to "原神", 8 to "星穹铁道", 12 to "绝区零", 152 to "鸣潮"
+    )
+
+    fun compatible(account: Account, gameId: Int): Boolean = when (account.type) {
+        "鸣潮官服" -> gameId == 152
+        "崩坏3B服" -> gameId == 1
+        else -> gameId in listOf(1, 4, 8, 12)
+    }
+
+    fun gamesForAccount(account: Account): List<Pair<Int, String>> =
+        all.filter { compatible(account, it.first) }
+}
+
+object LiveLink {
+    /** 由地址识别直播平台：douyin / bilibili / null（无法识别） */
+    fun detectPlatform(input: String): String? {
+        val url = Regex("""https?://[^\s"'<>，。；;]+""").find(input)?.value ?: input.trim()
+        return when {
+            Regex("""live\.douyin\.com/\d+""").containsMatchIn(url) ||
+                Regex("""douyin\.com/(?:[^/?#]+/)*live/\d+""").containsMatchIn(url) ||
+                Regex("""[?&](?:live_)?web_rid=\d+""").containsMatchIn(url) ||
+                url.contains("v.douyin.com/") -> "douyin"
+            Regex("""live\.bilibili\.com/\d+""").containsMatchIn(url) ||
+                url.contains("b23.tv/") -> "bilibili"
+            else -> null
+        }
+    }
+
+    fun platformLabel(input: String): String = when (detectPlatform(input)) {
+        "douyin" -> "抖音"
+        "bilibili" -> "B站"
+        else -> "—"
     }
 }
 

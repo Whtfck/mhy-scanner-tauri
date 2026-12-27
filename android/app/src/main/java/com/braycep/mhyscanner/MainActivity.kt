@@ -11,11 +11,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -23,6 +26,8 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.widget.doAfterTextChanged
 import com.braycep.mhyscanner.Ui.addSpace
 import com.braycep.mhyscanner.Ui.toast
 import com.google.zxing.BarcodeFormat
@@ -41,35 +46,51 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private enum class Page { MAIN, ACCT, GENERAL, DOUYIN, BILI, LOG }
+
+    private data class RowUi(val id: String, var url: String, var accountKey: String)
+
+    private class RowViews(
+        val status: TextView,
+        val button: Button,
+        val platform: TextView,
+        val type: TextView,
+        val accountButton: Button
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var store: AccountStore
     private lateinit var api: ApiClient
-    private lateinit var rootLayout: LinearLayout
-    private lateinit var statusText: TextView
-    private lateinit var accountLayout: LinearLayout
-    private lateinit var permissionLayout: LinearLayout
-    private lateinit var logText: TextView
-    private lateinit var liveInput: EditText
-    private lateinit var screenButton: android.widget.Button
-    private lateinit var liveButton: android.widget.Button
-    private lateinit var douyinButton: android.widget.Button
-    private lateinit var bilibiliButton: android.widget.Button
-    private var platform = "douyin"
+    private var page = Page.MAIN
+    private var settingsExpanded = true
+    private lateinit var pageLayout: LinearLayout
+    private lateinit var drawerLayout: LinearLayout
+    private lateinit var scrim: View
+    private lateinit var noticeLayout: LinearLayout
+    private var logText: TextView? = null
+    private var permissionLayout: LinearLayout? = null
+    private var screenStatusView: TextView? = null
+    private var screenButton: Button? = null
+    private var screenAccountButton: Button? = null
+    private val rows = mutableListOf<RowUi>()
+    private var rowSeq = 0
+    private var deleteMode = false
+    private val checkedRows = mutableSetOf<String>()
+    private val rowViews = mutableMapOf<String, RowViews>()
     private var pendingExportContent: String? = null
     private var qrPollJob: Job? = null
 
-    private val stateListener: () -> Unit = {
-        runOnUiThread { refreshDynamic() }
-    }
-    private val logListener: (String) -> Unit = {
-        runOnUiThread { refreshLogs() }
+    private val stateListener: () -> Unit = { runOnUiThread { refreshDynamic() } }
+    private val logListener: (String) -> Unit = { runOnUiThread { refreshLogs() } }
+    private val noticeListener: (ScannerState.Notice) -> Unit = { notice ->
+        runOnUiThread { showNotice(notice.text, notice.type) }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         AppLogger.log("通知权限结果 granted=$granted")
-        refreshPermissions()
+        if (page == Page.GENERAL) renderPage()
     }
 
     private val exportLauncher = registerForActivityResult(
@@ -86,10 +107,10 @@ class MainActivity : ComponentActivity() {
                     } ?: throw IllegalStateException("无法打开导出文件")
                 }
                 AppLogger.log("账号备份导出成功")
-                toast("账号已导出，请妥善保管文件和密码")
+                showNotice("账号已导出，请妥善保管文件和密码", "success")
             } catch (e: Exception) {
                 AppLogger.log("导出失败：${e.message}")
-                toast("导出失败：${e.message}")
+                showNotice("导出失败：${e.message}", "error")
             }
         }
     }
@@ -111,7 +132,7 @@ class MainActivity : ComponentActivity() {
                 }
                 showImportOptions(content)
             } catch (e: Exception) {
-                toast("读取导入文件失败：${e.message}")
+                showNotice("读取导入文件失败：${e.message}", "error")
                 AppLogger.log("读取导入文件失败：${e.message}")
             }
         }
@@ -121,11 +142,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppLogger.init(this)
         store = AccountStore(this)
+        AppLogger.enabled = store.settings.logEnabled
         api = ApiClient(store)
+        loadRows()
         buildUi()
         ScannerState.addListener(stateListener)
+        ScannerState.addNoticeListener(noticeListener)
         AppLogger.addListener(logListener)
-        refreshAll()
+        renderPage()
         handleIncomingIntent(intent)
     }
 
@@ -137,388 +161,808 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::rootLayout.isInitialized) refreshAll()
+        if (::pageLayout.isInitialized) refreshDynamic()
     }
 
     override fun onDestroy() {
         ScannerState.removeListener(stateListener)
+        ScannerState.removeNoticeListener(noticeListener)
         AppLogger.removeListener(logListener)
         qrPollJob?.cancel()
         scope.cancel()
         super.onDestroy()
     }
 
-    private fun buildUi() {
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Ui.background)
-            isFillViewport = true
+    // ---------- 基础 ----------
+    private fun loadRows() {
+        rows.clear()
+        val saved = store.settings.liveRows
+        if (saved.isEmpty()) {
+            rows += RowUi("row-${++rowSeq}", "", "")
+        } else {
+            saved.forEach { rows += RowUi("row-${++rowSeq}", it.url, it.accountKey) }
         }
-        rootLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(Ui.dp(context, 16), Ui.dp(context, 18), Ui.dp(context, 16), Ui.dp(context, 28))
-        }
-        scroll.addView(rootLayout)
-        setContentView(scroll)
-
-        rootLayout.addView(Ui.textView(this, "MHY 扫码器", 26f, Ui.textColor, true))
-        rootLayout.addView(
-            Ui.textView(
-                this,
-                "安卓版 · 悬浮窗识别屏幕 · 抖音/B站直播 · 与 PC 共享登录信息",
-                13.5f,
-                Ui.muted
-            )
-        )
-        rootLayout.addSpace(this, 14)
-
-        val statusCard = Ui.cardLayout(this)
-        statusText = Ui.textView(this, "待机", 15f, Ui.accent, true)
-        statusCard.addView(statusText)
-        rootLayout.addView(statusCard)
-        rootLayout.addSpace(this, 12)
-
-        val accountCard = Ui.cardLayout(this, "账号")
-        accountLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        accountCard.addView(accountLayout)
-        accountCard.addSpace(this, 12)
-        val accountButtons = Ui.row(this)
-        accountButtons.addView(
-            Ui.button(this, "导入 / 导出", primary = true) { showTransferMenu() },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        accountButtons.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 10), 1))
-        accountButtons.addView(
-            Ui.button(this, "添加账号") { showAddAccountMenu() },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        accountCard.addView(accountButtons)
-        accountCard.addSpace(this, 8)
-        accountCard.addView(
-            Ui.textView(
-                this,
-                "社区账号在一处登录后，另一处重新登录可能使旧登录失效。建议只在一端登录，再用加密备份共享到另一端。",
-                12.5f,
-                Ui.muted
-            )
-        )
-        rootLayout.addView(accountCard)
-        rootLayout.addSpace(this, 12)
-
-        val permissionCard = Ui.cardLayout(this, "权限")
-        permissionLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        permissionCard.addView(permissionLayout)
-        rootLayout.addView(permissionCard)
-        rootLayout.addSpace(this, 12)
-
-        val scanCard = Ui.cardLayout(this, "扫码监视")
-        screenButton = Ui.button(this, "监视屏幕", primary = true) { toggleScreen() }
-        scanCard.addView(screenButton)
-        scanCard.addSpace(this, 8)
-        scanCard.addView(
-            Ui.textView(
-                this,
-                "启动后切到游戏或直播 App，悬浮窗会显示监视状态；点击悬浮窗可停止。每次启动都需要系统屏幕采集授权。",
-                12.5f,
-                Ui.muted
-            )
-        )
-        scanCard.addSpace(this, 16)
-        val platformRow = Ui.row(this)
-        douyinButton = Ui.button(this, "抖音直播", primary = true) {
-            platform = "douyin"
-            refreshDynamic()
-        }
-        bilibiliButton = Ui.button(this, "Bilibili 直播") {
-            platform = "bilibili"
-            refreshDynamic()
-        }
-        platformRow.addView(
-            douyinButton,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        platformRow.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 10), 1))
-        platformRow.addView(
-            bilibiliButton,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        scanCard.addView(platformRow)
-        scanCard.addSpace(this, 10)
-        liveInput = Ui.editText(
-            this,
-            "粘贴抖音分享文本、直播链接或直播间 ID",
-            multiline = true
-        )
-        scanCard.addView(liveInput)
-        scanCard.addSpace(this, 10)
-        liveButton = Ui.button(this, "监视直播间", primary = true) { toggleLive() }
-        scanCard.addView(liveButton)
-        scanCard.addSpace(this, 8)
-        scanCard.addView(
-            Ui.textView(
-                this,
-                "也可以在抖音/B站里点分享，选择“MHY 扫码器”，会自动解析并开始监视。",
-                12.5f,
-                Ui.muted
-            )
-        )
-        rootLayout.addView(scanCard)
-        rootLayout.addSpace(this, 12)
-
-        rootLayout.addView(buildSettingsCard())
-        rootLayout.addSpace(this, 12)
-
-        val logCard = Ui.cardLayout(this, "日志")
-        logText = Ui.textView(this, "", 11.5f, Ui.muted).apply {
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextIsSelectable(true)
-        }
-        val logScroll = ScrollView(this).apply {
-            background = Ui.rounded(Color.rgb(18, 18, 22), 10, context, Ui.cardStroke)
-            setPadding(Ui.dp(context, 10), Ui.dp(context, 10), Ui.dp(context, 10), Ui.dp(context, 10))
-            addView(logText)
-        }
-        logCard.addView(
-            logScroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 220))
-        )
-        rootLayout.addView(logCard)
     }
 
-    private fun buildSettingsCard(): View {
-        val card = Ui.cardLayout(this, "选项与安全设置")
+    private fun persistRows() {
         val settings = store.settings
-        card.addView(
-            Ui.switchRow(
-                this,
-                "自动确认",
-                "识别到二维码后自动确认；关闭则弹窗询问",
-                settings.autoLogin
-            ) { value ->
-                val current = store.settings
-                current.autoLogin = value
-                store.settings = current
-                AppLogger.log("设置自动确认=$value")
+        settings.liveRows = rows.map { LiveRowCfg(it.url, it.accountKey) }.toMutableList()
+        store.settings = settings
+    }
+
+    private fun updateSettings(block: (AppSettings) -> Unit) {
+        val settings = store.settings
+        block(settings)
+        store.settings = settings
+    }
+
+    private fun accountByKey(key: String): Account? =
+        store.accounts.firstOrNull { it.key == key }
+
+    private fun accountLabel(account: Account?): String =
+        if (account == null) "不选" else "${account.type} · ${account.name.ifBlank { account.uid }}"
+
+    private fun ellipsize(view: TextView) {
+        view.isSingleLine = true
+        view.ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun statusColor(status: String): Int = when (status) {
+        "监控中", "确认中", "需验证码" -> Ui.warning
+        "登录成功" -> Ui.accent
+        "未开始" -> Ui.muted
+        else -> Ui.danger
+    }
+
+    /** 顶部中间通知：3 秒消失，多条堆叠，上条消失下条上移 */
+    private fun showNotice(text: String, type: String = "info") {
+        if (!::noticeLayout.isInitialized) {
+            toast(text)
+            return
+        }
+        AppLogger.log("通知: $text")
+        val color = when (type) {
+            "success" -> Ui.accent
+            "error" -> Ui.danger
+            "warning" -> Ui.warning
+            else -> Ui.textColor
+        }
+        val view = Ui.textView(this, text, 13.5f, Ui.textColor).apply {
+            background = Ui.rounded(Color.rgb(34, 34, 42), 10, context, color)
+            setPadding(Ui.dp(context, 14), Ui.dp(context, 9), Ui.dp(context, 14), Ui.dp(context, 9))
+            gravity = Gravity.CENTER
+            elevation = Ui.dp(context, 6).toFloat()
+            setOnLongClickListener {
+                toast(text)
+                true
+            }
+        }
+        val params = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = Ui.dp(this@MainActivity, 8)
+            leftMargin = Ui.dp(this@MainActivity, 24)
+            rightMargin = Ui.dp(this@MainActivity, 24)
+        }
+        noticeLayout.addView(view, params)
+        view.postDelayed({
+            noticeLayout.removeView(view)
+        }, 3000)
+    }
+
+    // ---------- 框架：顶栏 + 抽屉 + 页面 ----------
+    private fun buildUi() {
+        val frame = FrameLayout(this).apply { setBackgroundColor(Ui.background) }
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Ui.dp(context, 16), Ui.dp(context, 14), Ui.dp(context, 16), Ui.dp(context, 28))
+        }
+        root.addView(buildTopBar())
+        root.addSpace(this, 12)
+        pageLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(pageLayout)
+        scroll.addView(root)
+        frame.addView(scroll)
+
+        scrim = View(this).apply {
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+            visibility = View.GONE
+            setOnClickListener { setDrawer(false) }
+        }
+        frame.addView(scrim, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        drawerLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(24, 24, 30))
+            setPadding(Ui.dp(context, 12), Ui.dp(context, 56), Ui.dp(context, 12), Ui.dp(context, 12))
+            visibility = View.GONE
+            elevation = Ui.dp(context, 12).toFloat()
+        }
+        frame.addView(drawerLayout, FrameLayout.LayoutParams(
+            Ui.dp(this, 210), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START
+        ))
+        noticeLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, Ui.dp(context, 12), 0, 0)
+        }
+        frame.addView(noticeLayout, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP
+        ))
+        setContentView(frame)
+    }
+
+    private fun buildTopBar(): View {
+        val bar = Ui.row(this)
+        bar.addView(Ui.button(this, "☰") {
+            AppLogger.log("点击菜单")
+            setDrawer(drawerLayout.visibility != View.VISIBLE)
+        })
+        bar.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        bar.addView(Ui.button(this, "⌂") {
+            AppLogger.log("点击Home")
+            go(Page.MAIN)
+        })
+        val title = Ui.textView(this, "MHY 扫码器", 17f, Ui.textColor, true)
+        bar.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            leftMargin = Ui.dp(this@MainActivity, 12)
+        })
+        bar.addView(Ui.button(this, "日志") {
+            AppLogger.log("点击日志")
+            go(if (page == Page.LOG) Page.MAIN else Page.LOG)
+        })
+        return bar
+    }
+
+    private fun setDrawer(open: Boolean) {
+        if (open) buildDrawer()
+        drawerLayout.visibility = if (open) View.VISIBLE else View.GONE
+        scrim.visibility = if (open) View.VISIBLE else View.GONE
+    }
+
+    private fun buildDrawer() {
+        drawerLayout.removeAllViews()
+        fun item(label: String, target: Page?, indent: Boolean = false, onClick: (() -> Unit)? = null) {
+            val view = Ui.textView(this, label, 15f, Ui.textColor, page == target).apply {
+                setPadding(
+                    Ui.dp(context, if (indent) 28 else 12), Ui.dp(context, 12),
+                    Ui.dp(context, 12), Ui.dp(context, 12)
+                )
+                if (page == target) {
+                    background = Ui.rounded(Color.rgb(36, 36, 44), 8, context)
+                }
+                isClickable = true
+                setOnClickListener {
+                    if (onClick != null) onClick() else if (target != null) go(target)
+                }
+            }
+            drawerLayout.addView(view)
+        }
+        item("主界面", Page.MAIN)
+        item("账号管理", Page.ACCT)
+        item("设置 ${if (settingsExpanded) "▾" else "▸"}", null) {
+            settingsExpanded = !settingsExpanded
+            buildDrawer()
+        }
+        if (settingsExpanded) {
+            item("通用", Page.GENERAL, indent = true)
+            item("抖音", Page.DOUYIN, indent = true)
+            item("B站", Page.BILI, indent = true)
+        }
+    }
+
+    private fun go(target: Page) {
+        page = target
+        setDrawer(false)
+        AppLogger.log("切换页面 $target")
+        renderPage()
+    }
+
+    private fun renderPage() {
+        pageLayout.removeAllViews()
+        rowViews.clear()
+        logText = null
+        permissionLayout = null
+        screenStatusView = null
+        screenButton = null
+        screenAccountButton = null
+        when (page) {
+            Page.MAIN -> renderMain()
+            Page.ACCT -> renderAccounts()
+            Page.GENERAL -> renderGeneral()
+            Page.DOUYIN -> renderDouyin()
+            Page.BILI -> renderBili()
+            Page.LOG -> renderLog()
+        }
+        refreshDynamic()
+    }
+
+    private fun refreshDynamic() {
+        screenStatusView?.let {
+            val status = ScannerState.statusOf(ScannerState.SCREEN)
+            it.text = status
+            it.setTextColor(statusColor(status))
+        }
+        screenButton?.text =
+            if (ScannerState.screenScanning) "停止屏幕扫码" else "开启屏幕扫码"
+        rows.forEach { row ->
+            val views = rowViews[row.id] ?: return@forEach
+            val status = ScannerState.statusOf(row.id)
+            views.status.text = status
+            views.status.setTextColor(statusColor(status))
+            views.button.text = if (ScannerState.isRunning(row.id)) "停止" else "开启"
+        }
+    }
+
+    // ---------- 主界面 ----------
+    private fun renderMain() {
+        val screenCard = Ui.cardLayout(this, "屏幕扫码")
+        val screenRow = Ui.row(this)
+        val screenKey = store.settings.screenAccountKey
+        screenAccountButton = Ui.button(
+            this,
+            if (screenKey.isBlank()) "不选（按游戏用默认账号）" else accountLabel(accountByKey(screenKey))
+        ) {
+            AppLogger.log("点击屏幕扫码账号选择")
+            showAccountPicker("选择账号", allowNone = true, current = store.settings.screenAccountKey) { key ->
+                updateSettings { it.screenAccountKey = key }
+                AppLogger.log("屏幕扫码账号=${key.ifBlank { "不选" }}")
+                renderPage()
+            }
+        }
+        ellipsize(screenAccountButton!!)
+        screenRow.addView(
+            screenAccountButton,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        screenRow.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        screenButton = Ui.button(this, "开启屏幕扫码", primary = true) { toggleScreen() }
+        screenRow.addView(screenButton)
+        screenCard.addView(screenRow)
+        screenCard.addSpace(this, 8)
+        val statusRow = Ui.row(this)
+        statusRow.addView(Ui.textView(this, "状态：", 13f, Ui.muted))
+        screenStatusView = Ui.textView(this, ScannerState.statusOf(ScannerState.SCREEN), 14f, Ui.muted, true)
+        statusRow.addView(screenStatusView)
+        screenCard.addView(statusRow)
+        pageLayout.addView(screenCard)
+        pageLayout.addSpace(this, 12)
+
+        val liveCard = Ui.cardLayout(this)
+        val titleRow = Ui.row(this)
+        titleRow.addView(
+            Ui.textView(this, "直播识别", 17f, Ui.textColor, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        if (deleteMode) {
+            titleRow.addView(Ui.button(this, "取消") {
+                AppLogger.log("点击取消删行")
+                deleteMode = false
+                checkedRows.clear()
+                renderPage()
+            })
+            titleRow.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        }
+        titleRow.addView(
+            Ui.button(this, if (deleteMode) "删所选" else "删行", dangerButton = deleteMode) {
+                clickDeleteRows()
             }
         )
-        card.addSpace(this, 10)
-        card.addView(
-            Ui.switchRow(
-                this,
-                "成功后停止监视",
-                "安卓版成功后停止服务，不强制关闭 App",
-                settings.autoExit
-            ) { value ->
-                val current = store.settings
-                current.autoExit = value
-                store.settings = current
+        liveCard.addView(titleRow)
+        liveCard.addSpace(this, 10)
+        rows.forEachIndexed { index, row ->
+            liveCard.addView(buildLiveRow(row, index + 1))
+            if (index != rows.lastIndex) liveCard.addSpace(this, 10)
+        }
+        liveCard.addSpace(this, 12)
+        liveCard.addView(Ui.button(this, "+ 添加直播行") {
+            rows += RowUi("row-${++rowSeq}", "", "")
+            AppLogger.log("添加直播行，共${rows.size}行")
+            persistRows()
+            renderPage()
+        })
+        pageLayout.addView(liveCard)
+    }
+
+    private fun buildLiveRow(row: RowUi, rowNo: Int): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(Color.rgb(22, 22, 28), 10, context, Ui.cardStroke)
+            setPadding(Ui.dp(context, 12), Ui.dp(context, 10), Ui.dp(context, 12), Ui.dp(context, 10))
+        }
+        val header = Ui.row(this)
+        if (deleteMode) {
+            val check = CheckBox(this).apply {
+                isChecked = checkedRows.contains(row.id)
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) checkedRows += row.id else checkedRows -= row.id
+                    AppLogger.log("直播行$rowNo ${if (checked) "勾选" else "取消勾选"}删除")
+                }
             }
+            header.addView(check)
+        }
+        val platformView = Ui.textView(this, LiveLink.platformLabel(row.url), 13f, Ui.muted)
+        val typeView = Ui.textView(
+            this, accountByKey(row.accountKey)?.type ?: "—", 13f, Ui.muted
         )
-        card.addSpace(this, 10)
-        card.addView(
-            Ui.switchRow(
-                this,
-                "v6qbb 接口",
-                "允许请求 api.v6qbb.cloud 获取崩坏3 B服 dispatch",
-                settings.allowV6qbbDispatch
-            ) { value ->
-                val current = store.settings
-                current.allowV6qbbDispatch = value
-                store.settings = current
+        val headText = Ui.textView(this, "第${rowNo}行", 15f, Ui.textColor, true)
+        header.addView(headText)
+        header.addView(Ui.textView(this, " · ", 13f, Ui.muted))
+        header.addView(platformView)
+        header.addView(Ui.textView(this, " · ", 13f, Ui.muted))
+        header.addView(typeView)
+        val statusView = Ui.textView(
+            this, ScannerState.statusOf(row.id), 14f,
+            statusColor(ScannerState.statusOf(row.id)), true
+        )
+        header.addView(statusView, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { leftMargin = Ui.dp(this@MainActivity, 10) })
+        val toggle = Ui.button(
+            this,
+            if (ScannerState.isRunning(row.id)) "停止" else "开启",
+            primary = !ScannerState.isRunning(row.id)
+        ) { toggleRow(row, rowNo) }
+        header.addView(toggle)
+        card.addView(header)
+        card.addSpace(this, 8)
+
+        val urlInput = Ui.editText(this, "粘贴直播间地址", row.url).apply {
+            isEnabled = !ScannerState.isRunning(row.id)
+            setOnLongClickListener {
+                if (text.isNotBlank()) toast(text.toString())
+                true
             }
+            doAfterTextChanged { editable ->
+                row.url = editable?.toString().orEmpty()
+                platformView.text = LiveLink.platformLabel(row.url)
+                if (!ScannerState.isRunning(row.id)) {
+                    when {
+                        row.url.isNotBlank() && LiveLink.detectPlatform(row.url) == null ->
+                            ScannerState.setFlow(row.id, status = "地址错误", running = false, rowNo = rowNo)
+                        ScannerState.statusOf(row.id) == "地址错误" ->
+                            ScannerState.setFlow(row.id, status = "未开始", running = false, rowNo = rowNo)
+                    }
+                }
+                persistRows()
+            }
+        }
+        card.addView(urlInput)
+        card.addSpace(this, 8)
+        val accountButton = Ui.button(this, accountLabel(accountByKey(row.accountKey))) {
+            AppLogger.log("点击直播行${rowNo}账号选择")
+            showAccountPicker("选择账号", allowNone = true, current = row.accountKey) { key ->
+                row.accountKey = key
+                typeView.text = accountByKey(key)?.type ?: "—"
+                AppLogger.log("直播行$rowNo 账号=${accountLabel(accountByKey(key))}")
+                persistRows()
+                renderPage()
+            }
+        }
+        ellipsize(accountButton)
+        accountButton.isEnabled = !ScannerState.isRunning(row.id)
+        card.addView(accountButton)
+        rowViews[row.id] = RowViews(statusView, toggle, platformView, typeView, accountButton)
+        return card
+    }
+
+    private fun clickDeleteRows() {
+        if (!deleteMode) {
+            deleteMode = true
+            checkedRows.clear()
+            AppLogger.log("点击删行，进入选择模式")
+            renderPage()
+            return
+        }
+        val toDelete = rows.filter { checkedRows.contains(it.id) }
+        if (toDelete.isEmpty()) {
+            showNotice("请先勾选要删除的行", "warning")
+            return
+        }
+        val listing = toDelete.joinToString("\n") { row ->
+            "第${rows.indexOf(row) + 1}行：${row.url.ifBlank { "（空地址）" }}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("确认删除")
+            .setMessage("将删除以下 ${toDelete.size} 行：\n$listing")
+            .setPositiveButton("确认删除") { _, _ ->
+                toDelete.forEach { row ->
+                    if (ScannerState.isRunning(row.id)) ScannerService.stopLive(this, row.id)
+                    ScannerState.removeFlow(row.id)
+                }
+                rows.removeAll(toDelete.toSet())
+                if (rows.isEmpty()) rows += RowUi("row-${++rowSeq}", "", "")
+                checkedRows.clear()
+                deleteMode = false
+                AppLogger.log("删除直播行 ${toDelete.size} 行")
+                showNotice("已删除 ${toDelete.size} 行", "success")
+                persistRows()
+                renderPage()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun toggleScreen() {
+        if (ScannerState.screenScanning) {
+            AppLogger.log("点击停止屏幕扫码")
+            ScannerService.stop(this, ScannerService.ACTION_STOP_SCREEN)
+            return
+        }
+        AppLogger.log("点击开启屏幕扫码")
+        val screenKey = store.settings.screenAccountKey
+        if (screenKey.isBlank() && store.settings.defaultAccounts.isEmpty()) {
+            ScannerState.setFlow(ScannerState.SCREEN, status = "未设默认", running = false)
+            showNotice("开启失败：未选账号且未设置默认账号，请先在账号管理设置", "error")
+            AppLogger.log("屏幕 未选账号且无默认账号，拦截开启")
+            return
+        }
+        if (screenKey.isNotBlank() && accountByKey(screenKey) == null) {
+            ScannerState.setFlow(ScannerState.SCREEN, status = "未选账号", running = false)
+            showNotice("开启失败：所选账号不存在", "error")
+            return
+        }
+        ensureNotificationPermission()
+        val intent = Intent(this, CapturePermissionActivity::class.java).apply {
+            putExtra(ScannerService.EXTRA_ACCOUNT_KEY, screenKey)
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            AlertDialog.Builder(this)
+                .setTitle("尚未开启悬浮窗")
+                .setMessage("没有悬浮窗也能监视，但切到其他 App 后只能通过通知停止。建议先开启。")
+                .setPositiveButton("去开启") { _, _ ->
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                }
+                .setNeutralButton("继续监视") { _, _ -> startActivity(intent) }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        startActivity(intent)
+    }
+
+    private fun toggleRow(row: RowUi, rowNo: Int) {
+        if (ScannerState.isRunning(row.id)) {
+            AppLogger.log("点击停止直播行$rowNo")
+            ScannerService.stopLive(this, row.id)
+            return
+        }
+        AppLogger.log("点击开启直播行$rowNo")
+        val platform = LiveLink.detectPlatform(row.url)
+        if (platform == null) {
+            ScannerState.setFlow(row.id, status = "地址错误", running = false, rowNo = rowNo)
+            showNotice("第${rowNo}行开启失败：地址无法识别，请粘贴抖音/B站直播间地址", "error")
+            AppLogger.log("直播行$rowNo 地址无法识别，拦截开启")
+            return
+        }
+        if (accountByKey(row.accountKey) == null) {
+            ScannerState.setFlow(row.id, status = "未选账号", running = false, rowNo = rowNo)
+            showNotice("第${rowNo}行开启失败：未选择账号", "error")
+            AppLogger.log("直播行$rowNo 未选账号，拦截开启")
+            return
+        }
+        ensureNotificationPermission()
+        ScannerService.startLive(this, row.id, rowNo, row.accountKey, row.url, platform)
+    }
+
+    private fun showAccountPicker(
+        title: String,
+        allowNone: Boolean,
+        current: String,
+        onPick: (String) -> Unit
+    ) {
+        val accounts = store.accounts
+        val labels = mutableListOf<String>()
+        val keys = mutableListOf<String>()
+        if (allowNone) {
+            labels += "不选"
+            keys += ""
+        }
+        accounts.forEach {
+            labels += accountLabel(it) + if (it.key == current) " ✓" else ""
+            keys += it.key
+        }
+        if (labels.isEmpty()) {
+            showNotice("还没有账号，请先在账号管理添加", "warning")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(labels.toTypedArray()) { _, which -> onPick(keys[which]) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ---------- 账号管理 ----------
+    private fun renderAccounts() {
+        val card = Ui.cardLayout(this)
+        val titleRow = Ui.row(this)
+        titleRow.addView(
+            Ui.textView(this, "账号管理", 17f, Ui.textColor, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
+        titleRow.addView(Ui.button(this, "添加账号", primary = true) {
+            AppLogger.log("点击添加账号")
+            showAddAccountMenu()
+        })
+        titleRow.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        titleRow.addView(Ui.button(this, "导入 / 导出") {
+            AppLogger.log("点击导入导出")
+            showTransferMenu()
+        })
+        card.addView(titleRow)
         card.addSpace(this, 12)
+        val accounts = store.accounts
+        if (accounts.isEmpty()) {
+            card.addView(Ui.textView(this, "还没有账号，点击右上角添加", 14f, Ui.muted))
+        }
+        accounts.forEachIndexed { index, account ->
+            card.addView(buildAccountRow(account, index + 1))
+            if (index != accounts.lastIndex) card.addSpace(this, 10)
+        }
+        card.addSpace(this, 10)
+        card.addView(
+            Ui.textView(
+                this,
+                "默认账号按游戏分，每游戏只能选一个；点亮即为该游戏默认，再点取消。" +
+                    "社区账号在一处登录后，另一处重新登录可能使旧登录失效，建议用加密备份共享。",
+                12.5f, Ui.muted
+            )
+        )
+        pageLayout.addView(card)
+    }
+
+    private fun buildAccountRow(account: Account, index: Int): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(Color.rgb(22, 22, 28), 10, context, Ui.cardStroke)
+            setPadding(Ui.dp(context, 12), Ui.dp(context, 10), Ui.dp(context, 12), Ui.dp(context, 10))
+        }
+        val nameView = Ui.textView(
+            this, "$index. ${account.name.ifBlank { "未命名账号" }}", 15f, Ui.textColor, true
+        )
+        ellipsize(nameView)
+        nameView.setOnLongClickListener {
+            toast("${account.name} · ${account.type} · UID ${account.uid}")
+            true
+        }
+        card.addView(nameView)
+        val sub = Ui.textView(
+            this,
+            "${account.type} · UID ${account.uid}" +
+                if (account.note.isNotBlank()) " · ${account.note}" else "",
+            12.5f, Ui.muted
+        )
+        ellipsize(sub)
+        card.addView(sub)
+        card.addSpace(this, 8)
+        // 每游戏默认 chip
+        val chipRow = Ui.row(this)
+        chipRow.addView(Ui.textView(this, "默认：", 12.5f, Ui.muted))
+        val defaults = store.settings.defaultAccounts
+        Games.gamesForAccount(account).forEach { (_, gameLabel) ->
+            val isDefault = defaults[gameLabel] == account.key
+            val chip = Ui.button(this, gameLabel, primary = isDefault) {
+                updateSettings { settings ->
+                    if (settings.defaultAccounts[gameLabel] == account.key) {
+                        settings.defaultAccounts.remove(gameLabel)
+                    } else {
+                        settings.defaultAccounts[gameLabel] = account.key
+                    }
+                }
+                AppLogger.log("设置默认账号 $gameLabel=${account.name}")
+                renderPage()
+            }
+            chip.textSize = 12f
+            chip.minHeight = Ui.dp(this, 36)
+            chipRow.addView(chip)
+            chipRow.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 6), 1))
+        }
+        card.addView(chipRow)
+        card.addSpace(this, 8)
+        val actions = Ui.row(this)
+        actions.addView(Ui.button(this, "备注") { showEditNote(account) })
+        actions.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        actions.addView(Ui.button(this, "复制Cookie") {
+            if (account.type != "官服") {
+                showNotice("暂时不支持该类型复制 Cookie", "warning")
+            } else {
+                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                clipboard.setPrimaryClip(
+                    android.content.ClipData.newPlainText(
+                        "cookie",
+                        "stoken=${account.accessKey}; stuid=${account.uid}; mid=${account.mid}"
+                    )
+                )
+                AppLogger.log("复制Cookie ${account.name}")
+                showNotice("Cookie 已复制（注意剪贴板泄露风险）", "success")
+            }
+        })
+        actions.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        actions.addView(Ui.button(this, "删除", dangerButton = true) {
+            AlertDialog.Builder(this)
+                .setTitle("删除账号")
+                .setMessage("确定删除 ${account.name} 吗？")
+                .setPositiveButton("删除") { _, _ ->
+                    store.delete(account)
+                    rows.forEach { if (it.accountKey == account.key) it.accountKey = "" }
+                    AppLogger.log("删除账号 ${account.name}（${account.type}）")
+                    showNotice("已删除账号：${account.name}", "info")
+                    renderPage()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        })
+        card.addView(actions)
+        return card
+    }
+
+    private fun showEditNote(account: Account) {
+        val layout = dialogLayout()
+        val input = Ui.editText(this, "备注", account.note)
+        layout.addView(input)
+        AlertDialog.Builder(this)
+            .setTitle("修改备注")
+            .setView(layout)
+            .setPositiveButton("保存") { _, _ ->
+                store.accounts = store.accounts.map {
+                    if (it.key == account.key) it.copy(note = input.text.toString()) else it
+                }
+                AppLogger.log("修改备注 ${account.name}")
+                renderPage()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ---------- 设置 ----------
+    private fun renderGeneral() {
+        val settings = store.settings
+        val card = Ui.cardLayout(this, "设置 · 通用")
+        card.addView(Ui.switchRow(
+            this, "自动确认登录", "识别后自动确认；屏幕上别人的码也会登录你的账号",
+            settings.autoLogin
+        ) { value ->
+            updateSettings { it.autoLogin = value }
+            AppLogger.log("设置自动确认=$value")
+        })
+        card.addSpace(this, 10)
+        card.addView(Ui.switchRow(
+            this, "日志开关", "记录每个事件到应用日志文件", settings.logEnabled
+        ) { value ->
+            updateSettings { it.logEnabled = value }
+            AppLogger.enabled = value
+            if (value) AppLogger.log("日志开关已开启")
+        })
+        card.addSpace(this, 14)
         card.addView(Ui.textView(this, "屏幕识别间隔（毫秒）", 15f, Ui.textColor, true))
         card.addSpace(this, 4)
         card.addView(
             Ui.textView(
-                this,
-                "两次屏幕识别之间的间隔，越小越快、耗电和发热越高；建议 100~500，范围 50~5000",
-                12.5f,
-                Ui.muted
+                this, "最低 10ms。越小越快，耗电发热越高；日常建议 100~500",
+                12.5f, Ui.muted
             )
         )
         card.addSpace(this, 8)
         val intervalInput = Ui.editText(
-            this,
-            "例如 220",
-            settings.screenScanIntervalMs.toString(),
-            numeric = true
+            this, "例如 220", settings.screenScanIntervalMs.toString(), numeric = true
         )
         card.addView(intervalInput)
         card.addSpace(this, 8)
         card.addView(Ui.button(this, "保存识别间隔", primary = true) {
             val value = intervalInput.text.toString().trim().toLongOrNull()
-            if (value == null || value !in 50..5000) {
-                toast("请输入 50~5000 之间的毫秒数")
+            if (value == null || value !in 10..5000) {
+                showNotice("请输入 10~5000 之间的毫秒数", "warning")
                 return@button
             }
-            val current = store.settings
-            current.screenScanIntervalMs = value
-            store.settings = current
+            updateSettings { it.screenScanIntervalMs = value }
             AppLogger.log("设置屏幕识别间隔=${value}ms")
-            toast("屏幕识别间隔已设为 ${value}ms")
+            showNotice("屏幕识别间隔已设为 ${value}ms", "success")
+        })
+        pageLayout.addView(card)
+        pageLayout.addSpace(this, 12)
+
+        val permissionCard = Ui.cardLayout(this, "权限")
+        permissionLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        permissionCard.addView(permissionLayout)
+        pageLayout.addView(permissionCard)
+        refreshPermissions()
+    }
+
+    private fun renderDouyin() {
+        val card = Ui.cardLayout(this, "设置 · 抖音")
+        card.addView(Ui.textView(this, "Cookie（可选）", 15f, Ui.textColor, true))
+        card.addSpace(this, 4)
+        card.addView(
+            Ui.textView(this, "接口被风控时填自己的抖音 Cookie，仅存本地", 12.5f, Ui.muted)
+        )
+        card.addSpace(this, 8)
+        val cookie = Ui.editText(
+            this, "live.douyin.com Cookie", store.settings.douyinCookie,
+            password = true, multiline = true
+        )
+        card.addView(cookie)
+        card.addSpace(this, 10)
+        card.addView(Ui.button(this, "保存", primary = true) {
+            updateSettings { it.douyinCookie = cookie.text.toString().trim() }
+            AppLogger.log("保存抖音Cookie设置")
+            showNotice("抖音设置已保存", "success")
+        })
+        pageLayout.addView(card)
+    }
+
+    private fun renderBili() {
+        val settings = store.settings
+        val card = Ui.cardLayout(this, "设置 · B站")
+        card.addView(Ui.textView(this, "B服 dispatch（可选）", 15f, Ui.textColor, true))
+        card.addSpace(this, 4)
+        card.addView(
+            Ui.textView(this, "自备 dispatch，填了就不请求 v6qbb", 12.5f, Ui.muted)
+        )
+        card.addSpace(this, 8)
+        val dispatch = Ui.editText(
+            this, "dispatch 字符串", settings.bh3Dispatch, multiline = true
+        )
+        card.addView(dispatch)
+        card.addSpace(this, 10)
+        card.addView(Ui.button(this, "保存 dispatch", primary = true) {
+            updateSettings { it.bh3Dispatch = dispatch.text.toString().trim() }
+            AppLogger.log("保存B服dispatch设置")
+            showNotice("B站设置已保存", "success")
         })
         card.addSpace(this, 12)
-        card.addView(Ui.button(this, "编辑抖音 Cookie / B服 dispatch") {
-            showAdvancedSettings()
+        card.addView(Ui.switchRow(
+            this, "允许请求 v6qbb 获取 dispatch", "默认关闭",
+            settings.allowV6qbbDispatch
+        ) { value ->
+            updateSettings { it.allowV6qbbDispatch = value }
+            AppLogger.log("设置允许v6qbb=$value")
         })
-        return card
-    }
-
-    private fun refreshAll() {
-        refreshAccounts()
-        refreshPermissions()
-        refreshDynamic()
-        refreshLogs()
-    }
-
-    private fun refreshDynamic() {
-        if (!::statusText.isInitialized) return
-        statusText.text = ScannerState.status
-        statusText.setTextColor(if (ScannerState.scanning) Ui.accent else Ui.muted)
-        screenButton.text = if (ScannerState.screenScanning) {
-            "屏幕监视中，点击停止"
-        } else {
-            "监视屏幕"
-        }
-        liveButton.text = if (ScannerState.liveScanning) {
-            "直播监视中，点击停止"
-        } else {
-            "监视直播间"
-        }
-        douyinButton.background = Ui.rounded(
-            if (platform == "douyin") Ui.accent else Color.rgb(42, 42, 50),
-            10,
-            this,
-            if (platform == "douyin") null else Ui.cardStroke
-        )
-        douyinButton.setTextColor(
-            if (platform == "douyin") Color.rgb(8, 35, 27) else Ui.textColor
-        )
-        bilibiliButton.background = Ui.rounded(
-            if (platform == "bilibili") Ui.accent else Color.rgb(42, 42, 50),
-            10,
-            this,
-            if (platform == "bilibili") null else Ui.cardStroke
-        )
-        bilibiliButton.setTextColor(
-            if (platform == "bilibili") Color.rgb(8, 35, 27) else Ui.textColor
-        )
-    }
-
-    private fun refreshAccounts() {
-        if (!::accountLayout.isInitialized) return
-        accountLayout.removeAllViews()
-        val accounts = store.accounts
-        if (accounts.isEmpty()) {
-            accountLayout.addView(
-                Ui.textView(
-                    this,
-                    "还没有账号。推荐先在 PC 端导出加密备份，再在这里导入。",
-                    14f,
-                    Ui.muted
-                )
-            )
-            return
-        }
-        accounts.forEachIndexed { index, account ->
-            val selected = account.key == store.selectedKey
-            val row = Ui.row(this).apply {
-                background = Ui.rounded(
-                    if (selected) Color.rgb(24, 54, 46) else Color.rgb(22, 22, 28),
-                    10,
-                    context,
-                    if (selected) Ui.accent else Ui.cardStroke
-                )
-                setPadding(Ui.dp(context, 12), Ui.dp(context, 10), Ui.dp(context, 12), Ui.dp(context, 10))
-                isClickable = true
-                setOnClickListener {
-                    store.selectedKey = account.key
-                    AppLogger.log("选中账号 ${account.name}（${account.type}）")
-                    refreshAccounts()
-                }
-                setOnLongClickListener {
-                    showAccountMenu(account)
-                    true
-                }
-            }
-            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            texts.addView(
-                Ui.textView(
-                    this,
-                    "${index + 1}. ${account.name.ifBlank { "未命名账号" }}",
-                    15f,
-                    Ui.textColor,
-                    true
-                )
-            )
-            texts.addView(
-                Ui.textView(
-                    this,
-                    "${account.type} · UID ${account.uid}" +
-                        if (account.note.isNotBlank()) " · ${account.note}" else "",
-                    12.5f,
-                    Ui.muted
-                )
-            )
-            row.addView(
-                texts,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            if (selected) {
-                row.addView(Ui.textView(this, "默认", 12f, Ui.accent, true))
-            }
-            accountLayout.addView(row)
-            if (index != accounts.lastIndex) accountLayout.addSpace(this, 8)
-        }
-        accountLayout.addSpace(this, 8)
-        accountLayout.addView(
-            Ui.textView(this, "点按设为默认；长按可改备注或删除。识别二维码时仍会按游戏类型自动匹配账号。", 12f, Ui.muted)
-        )
+        pageLayout.addView(card)
     }
 
     private fun refreshPermissions() {
-        if (!::permissionLayout.isInitialized) return
-        permissionLayout.removeAllViews()
+        val layout = permissionLayout ?: return
+        layout.removeAllViews()
         val overlayGranted = Settings.canDrawOverlays(this)
         val notificationGranted = Build.VERSION.SDK_INT < 33 ||
             ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
+                this, Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
         val batteryGranted = getSystemService(PowerManager::class.java)
             .isIgnoringBatteryOptimizations(packageName)
-
         addPermissionRow(
-            "悬浮窗",
-            if (overlayGranted) "已允许，可在其他 App 上显示监视状态" else "未允许，监视时只能通过通知控制",
-            overlayGranted,
-            "去开启"
+            layout, "悬浮窗",
+            if (overlayGranted) "已允许" else "未允许，监视时只能通过通知控制",
+            overlayGranted, "去开启"
         ) {
             startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
             )
         }
-        permissionLayout.addSpace(this, 10)
+        layout.addSpace(this, 10)
         addPermissionRow(
-            "通知",
+            layout, "通知",
             if (notificationGranted) "已允许" else "未允许，前台服务和扫码结果可能不显示",
-            notificationGranted,
-            "申请"
+            notificationGranted, "申请"
         ) {
             if (Build.VERSION.SDK_INT >= 33) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        permissionLayout.addSpace(this, 10)
+        layout.addSpace(this, 10)
         addPermissionRow(
-            "后台运行",
+            layout, "后台运行",
             if (batteryGranted) "已忽略电池优化" else "建议忽略电池优化，避免直播监视被系统杀掉",
-            batteryGranted,
-            "去设置"
+            batteryGranted, "去设置"
         ) {
             runCatching {
                 startActivity(
@@ -531,18 +975,18 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }
-        permissionLayout.addSpace(this, 8)
-        permissionLayout.addView(
+        layout.addSpace(this, 8)
+        layout.addView(
             Ui.textView(
                 this,
-                "屏幕采集不设永久权限：每次点“监视屏幕”都会由系统弹窗授权，符合 Android 12+ 的 MediaProjection 规则。",
-                12.5f,
-                Ui.muted
+                "屏幕采集每次启动都由系统弹窗授权，符合 Android 12+ MediaProjection 规则。",
+                12.5f, Ui.muted
             )
         )
     }
 
     private fun addPermissionRow(
+        parent: LinearLayout,
         title: String,
         description: String,
         granted: Boolean,
@@ -556,89 +1000,94 @@ class MainActivity : ComponentActivity() {
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(Ui.textView(this, title, 15f, Ui.textColor, true))
         texts.addView(
-            Ui.textView(
-                this,
-                description,
-                12.5f,
-                if (granted) Ui.accent else Ui.warning
-            )
+            Ui.textView(this, description, 12.5f, if (granted) Ui.accent else Ui.warning)
         )
-        row.addView(
-            texts,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
+        row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (!granted) {
             row.addView(Ui.button(this, buttonText) { onClick() })
         } else {
             row.addView(Ui.textView(this, "✓", 18f, Ui.accent, true))
         }
-        permissionLayout.addView(row)
+        parent.addView(row)
+    }
+
+    // ---------- 日志页 ----------
+    private fun renderLog() {
+        val card = Ui.cardLayout(this)
+        val titleRow = Ui.row(this)
+        titleRow.addView(
+            Ui.textView(this, "日志", 17f, Ui.textColor, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        titleRow.addView(Ui.button(this, "刷新") {
+            AppLogger.log("点击刷新日志")
+            refreshLogs()
+        })
+        titleRow.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        titleRow.addView(Ui.button(this, "打开日志文件") {
+            AppLogger.log("点击打开日志文件")
+            openLogFile()
+        })
+        titleRow.addView(View(this), LinearLayout.LayoutParams(Ui.dp(this, 8), 1))
+        titleRow.addView(Ui.button(this, "清空") {
+            AppLogger.clear()
+            AppLogger.log("日志已清空")
+            refreshLogs()
+            showNotice("日志已清空", "info")
+        })
+        card.addView(titleRow)
+        card.addSpace(this, 10)
+        logText = Ui.textView(this, "", 11.5f, Ui.muted).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        val logScroll = ScrollView(this).apply {
+            background = Ui.rounded(Color.rgb(18, 18, 22), 10, context, Ui.cardStroke)
+            setPadding(Ui.dp(context, 10), Ui.dp(context, 10), Ui.dp(context, 10), Ui.dp(context, 10))
+            addView(logText)
+        }
+        card.addView(
+            logScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 460))
+        )
+        pageLayout.addView(card)
+        refreshLogs()
     }
 
     private fun refreshLogs() {
-        if (!::logText.isInitialized) return
-        logText.text = AppLogger.recentText().ifBlank { "暂无日志" }
+        logText?.text = AppLogger.recentText().ifBlank { "暂无日志" }
     }
 
-    private fun toggleScreen() {
-        AppLogger.log("点击${if (ScannerState.screenScanning) "停止" else "开始"}屏幕监视")
-        if (ScannerState.screenScanning) {
-            ScannerService.stop(this, ScannerService.ACTION_STOP_SCREEN)
+    /** 用系统默认应用打开/分享日志文件，不指定具体程序 */
+    private fun openLogFile() {
+        val file = AppLogger.file()
+        if (file == null || !file.exists()) {
+            showNotice("日志文件不存在", "warning")
             return
         }
-        if (store.accounts.isEmpty()) {
-            toast("请先导入或添加账号")
-            showTransferMenu()
-            return
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val view = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "text/plain")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        ensureNotificationPermission()
-        if (!Settings.canDrawOverlays(this)) {
-            AlertDialog.Builder(this)
-                .setTitle("尚未开启悬浮窗")
-                .setMessage("没有悬浮窗也能监视，但切到其他 App 后只能通过通知停止。建议先开启。")
-                .setPositiveButton("去开启") { _, _ ->
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:$packageName")
-                        )
-                    )
-                }
-                .setNeutralButton("继续监视") { _, _ ->
-                    startActivity(Intent(this, CapturePermissionActivity::class.java))
-                }
-                .setNegativeButton("取消", null)
-                .show()
-            return
+        runCatching { startActivity(view) }.onFailure {
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                startActivity(Intent.createChooser(share, "分享日志文件"))
+            }.onFailure {
+                showNotice("没有可打开日志文件的应用", "error")
+            }
         }
-        startActivity(Intent(this, CapturePermissionActivity::class.java))
-    }
-
-    private fun toggleLive() {
-        AppLogger.log("点击${if (ScannerState.liveScanning) "停止" else "开始"}直播监视")
-        if (ScannerState.liveScanning) {
-            ScannerService.stop(this, ScannerService.ACTION_STOP_LIVE)
-            return
-        }
-        val input = liveInput.text.toString().trim()
-        if (input.isBlank()) {
-            toast("请粘贴抖音分享文本、直播链接或直播间 ID")
-            return
-        }
-        if (store.accounts.isEmpty()) {
-            toast("请先导入或添加账号")
-            showTransferMenu()
-            return
-        }
-        ensureNotificationPermission()
-        ScannerService.startLive(this, input, platform)
     }
 
     private fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
+                this, Manifest.permission.POST_NOTIFICATIONS
             ) != PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -655,25 +1104,30 @@ class MainActivity : ComponentActivity() {
         if (sharedText.isBlank()) return
         source.action = Intent.ACTION_MAIN
         AppLogger.log("收到分享内容：${sharedText.take(160)}")
-        liveInput.setText(sharedText)
-        platform = if (
-            sharedText.contains("bilibili.com") || sharedText.contains("b23.tv")
-        ) {
-            "bilibili"
-        } else {
-            "douyin"
+        page = Page.MAIN
+        // 填入第一个空行，没有则新增一行
+        var row = rows.firstOrNull { it.url.isBlank() && !ScannerState.isRunning(it.id) }
+        if (row == null) {
+            row = RowUi("row-${++rowSeq}", "", "")
+            rows += row
         }
-        refreshDynamic()
+        row.url = sharedText
+        if (accountByKey(row.accountKey) == null) {
+            row.accountKey = store.selectedKey?.takeIf { accountByKey(it) != null }
+                ?: store.accounts.firstOrNull()?.key.orEmpty()
+        }
+        persistRows()
+        renderPage()
+        val rowNo = rows.indexOf(row) + 1
         if (store.accounts.isEmpty()) {
-            toast("已收到直播分享，请先导入账号后再开始监视")
-            showTransferMenu()
+            showNotice("已收到直播分享（第${rowNo}行），请先添加账号后再开始监视", "warning")
         } else {
             ensureNotificationPermission()
-            toast("正在解析直播分享并开始监视")
-            ScannerService.startLive(this, sharedText, platform)
+            toggleRow(row, rowNo)
         }
     }
 
+    // ---------- 导入 / 导出 ----------
     private fun showTransferMenu() {
         AlertDialog.Builder(this)
             .setTitle("跨端导入 / 导出账号")
@@ -692,7 +1146,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showExportDialog() {
         if (store.accounts.isEmpty()) {
-            toast("没有可导出的账号")
+            showNotice("没有可导出的账号", "warning")
             return
         }
         val layout = dialogLayout()
@@ -700,8 +1154,7 @@ class MainActivity : ComponentActivity() {
             Ui.textView(
                 this,
                 "导出文件使用密码加密（AES-256-GCM），可在 PC 版或另一台安卓设备直接导入。",
-                13.5f,
-                Ui.muted
+                13.5f, Ui.muted
             )
         )
         layout.addSpace(this, 12)
@@ -717,11 +1170,11 @@ class MainActivity : ComponentActivity() {
                 val first = password.text.toString()
                 val second = password2.text.toString()
                 if (first.length < 8) {
-                    toast("导出密码至少需要 8 个字符")
+                    showNotice("导出密码至少需要 8 个字符", "warning")
                     return@setPositiveButton
                 }
                 if (first != second) {
-                    toast("两次输入的导出密码不一致")
+                    showNotice("两次输入的导出密码不一致", "warning")
                     return@setPositiveButton
                 }
                 scope.launch {
@@ -732,7 +1185,7 @@ class MainActivity : ComponentActivity() {
                         val date = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(Date())
                         exportLauncher.launch("mhy-scanner-accounts-$date.mhyscanner")
                     } catch (e: Exception) {
-                        toast("导出失败：${e.message}")
+                        showNotice("导出失败：${e.message}", "error")
                     }
                 }
             }
@@ -746,8 +1199,7 @@ class MainActivity : ComponentActivity() {
             Ui.textView(
                 this,
                 "支持 .mhyscanner 加密备份，也支持旧版 PC Config/userinfo.json。DPAPI 加密的 PC 配置需先在 PC 端导出。",
-                13.5f,
-                Ui.muted
+                13.5f, Ui.muted
             )
         )
         layout.addSpace(this, 12)
@@ -767,10 +1219,8 @@ class MainActivity : ComponentActivity() {
         layout.addView(importSettings)
         layout.addView(
             Ui.textView(
-                this,
-                "默认合并：同类型、同 UID 的账号更新令牌，其他账号保留。",
-                12.5f,
-                Ui.muted
+                this, "默认合并：同类型、同 UID 的账号更新令牌，其他账号保留。",
+                12.5f, Ui.muted
             )
         )
         AlertDialog.Builder(this)
@@ -783,16 +1233,15 @@ class MainActivity : ComponentActivity() {
                             BackupCrypto.parseImport(content, password.text.toString())
                         }
                         val (added, updated) = store.importPayload(
-                            payload,
-                            replace.isChecked,
-                            importSettings.isChecked
+                            payload, replace.isChecked, importSettings.isChecked
                         )
                         AppLogger.log("导入账号完成 added=$added updated=$updated")
-                        toast("导入完成：新增 $added 个，更新 $updated 个")
-                        rebuildSettingsAndRefresh()
+                        showNotice("导入完成：新增 $added 个，更新 $updated 个", "success")
+                        loadRows()
+                        renderPage()
                     } catch (e: Exception) {
                         AppLogger.log("导入失败：${e.message}")
-                        toast("导入失败：${e.message}")
+                        showNotice("导入失败：${e.message}", "error")
                     }
                 }
             }
@@ -800,35 +1249,47 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    private fun rebuildSettingsAndRefresh() {
-        // 设置卡片的开关状态在构建时读取；导入设置后重建整个界面最可靠。
-        val currentLive = liveInput.text.toString()
-        buildUi()
-        liveInput.setText(currentLive)
-        refreshAll()
-    }
-
+    // ---------- 添加账号（类型联动方式） ----------
     private fun showAddAccountMenu() {
+        val types = arrayOf("米哈游官服", "崩坏3 B服", "鸣潮（库洛）")
         AlertDialog.Builder(this)
-            .setTitle("添加账号")
+            .setTitle("添加账号 · 选择类型")
             .setMessage("注意：在安卓端重新登录社区账号，可能使 PC 端旧登录失效。共享登录信息请优先使用导入。")
-            .setItems(
-                arrayOf(
-                    "米游社扫码登录",
-                    "Cookie 登录（官服）",
-                    "Bilibili 崩坏3",
-                    "鸣潮（库街区短信）"
-                )
-            ) { _, which ->
+            .setItems(types) { _, which ->
+                AppLogger.log("添加账号选择类型 ${types[which]}")
                 when (which) {
-                    0 -> showMihoyoQrLogin()
-                    1 -> showCookieLogin()
-                    2 -> showBiliLogin()
-                    3 -> showKuroLogin()
+                    0 -> showMihoyoMethodMenu()
+                    1 -> showBiliLogin()
+                    2 -> showKuroLogin()
                 }
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    private fun showMihoyoMethodMenu() {
+        val methods = arrayOf(
+            "扫码登录", "Cookie 登录", "短信登录（确认接口损坏，暂不可用）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("米哈游官服 · 选择方式")
+            .setItems(methods) { _, which ->
+                AppLogger.log("添加账号选择方式 ${methods[which]}")
+                when (which) {
+                    0 -> showMihoyoQrLogin()
+                    1 -> showCookieLogin()
+                    2 -> showNotice("短信确认登录接口原版已损坏，暂不可用，只能发码", "warning")
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun onAccountAdded(account: Account, source: String) {
+        store.upsert(account)
+        AppLogger.log("$source 添加账号 ${account.name}（${account.type}）")
+        showNotice("添加账号成功：${account.name}", "success")
+        if (page == Page.ACCT || page == Page.MAIN) renderPage()
     }
 
     private fun showMihoyoQrLogin() {
@@ -868,11 +1329,8 @@ class MainActivity : ComponentActivity() {
                         delay(1000)
                         val account = runCatching { api.pollMihoyoQrLogin(ticket) }.getOrNull()
                         if (account != null) {
-                            store.upsert(account)
-                            AppLogger.log("米游社扫码添加账号 ${account.name}")
-                            toast("添加成功")
                             dialog.dismiss()
-                            refreshAccounts()
+                            onAccountAdded(account, "米游社扫码")
                             break
                         }
                     }
@@ -886,11 +1344,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showCookieLogin() {
         val layout = dialogLayout()
-        val input = Ui.editText(
-            this,
-            "粘贴包含 stoken / mid / stuid 的 Cookie",
-            multiline = true
-        )
+        val input = Ui.editText(this, "粘贴包含 stoken / mid / stuid 的 Cookie", multiline = true)
         layout.addView(input)
         AlertDialog.Builder(this)
             .setTitle("Cookie 登录")
@@ -898,12 +1352,10 @@ class MainActivity : ComponentActivity() {
             .setPositiveButton("登录") { _, _ ->
                 scope.launch {
                     try {
-                        val account = api.accountFromCookie(input.text.toString())
-                        store.upsert(account)
-                        toast("添加成功")
-                        refreshAccounts()
+                        onAccountAdded(api.accountFromCookie(input.text.toString()), "Cookie")
                     } catch (e: Exception) {
-                        toast("Cookie 登录失败：${e.message}")
+                        showNotice("Cookie 登录失败：${e.message}", "error")
+                        AppLogger.log("Cookie登录失败：${e.message}")
                     }
                 }
             }
@@ -919,7 +1371,7 @@ class MainActivity : ComponentActivity() {
         layout.addSpace(this, 10)
         layout.addView(password)
         AlertDialog.Builder(this)
-            .setTitle("Bilibili 崩坏3")
+            .setTitle("崩坏3 B服 · 账号密码登录")
             .setView(layout)
             .setPositiveButton("登录") { _, _ ->
                 doBiliLogin(user.text.toString(), password.text.toString(), null)
@@ -937,21 +1389,15 @@ class MainActivity : ComponentActivity() {
             try {
                 val result = api.biliLogin(user, password, geetest)
                 when {
-                    result.code == 0 && result.account != null -> {
-                        store.upsert(result.account)
-                        toast("添加成功")
-                        refreshAccounts()
-                    }
+                    result.code == 0 && result.account != null ->
+                        onAccountAdded(result.account, "B服")
                     result.code == 200000 -> {
                         val (gtUser, gt, challenge) = api.biliCaptcha()
                         GeetestDialog.showV3(
-                            this@MainActivity,
-                            gt,
-                            challenge,
+                            this@MainActivity, gt, challenge,
                             onSuccess = { validate ->
                                 doBiliLogin(
-                                    user,
-                                    password,
+                                    user, password,
                                     Triple(
                                         gtUser,
                                         validate.optString("geetest_challenge"),
@@ -959,13 +1405,15 @@ class MainActivity : ComponentActivity() {
                                     )
                                 )
                             },
-                            onError = { toast(it) }
+                            onError = { showNotice(it, "error") }
                         )
                     }
-                    else -> toast(result.message.ifBlank { "B服登录失败 code=${result.code}" })
+                    else -> showNotice(
+                        result.message.ifBlank { "B服登录失败 code=${result.code}" }, "error"
+                    )
                 }
             } catch (e: Exception) {
-                toast("B服登录失败：${e.message}")
+                showNotice("B服登录失败：${e.message}", "error")
                 AppLogger.log("B服登录失败：${e.message}")
             }
         }
@@ -977,133 +1425,44 @@ class MainActivity : ComponentActivity() {
         val code = Ui.editText(this, "收到的验证码", numeric = true)
         layout.addView(phone)
         layout.addSpace(this, 10)
-        layout.addView(
-            Ui.button(this, "发送验证码") {
-                val number = phone.text.toString().trim()
-                if (number.length != 11) {
-                    toast("请输入 11 位手机号")
-                    return@button
-                }
-                GeetestDialog.showV4(
-                    this,
-                    "3f7e2d848ce0cb7e7d019d621e556ce2",
-                    onSuccess = { validate ->
-                        scope.launch {
-                            try {
-                                api.kuroSendSms(number, validate.toString())
-                                toast("验证码已发送")
-                            } catch (e: Exception) {
-                                toast("发送失败：${e.message}")
-                            }
-                        }
-                    },
-                    onError = { toast(it) }
-                )
+        layout.addView(Ui.button(this, "发送验证码") {
+            val number = phone.text.toString().trim()
+            if (number.length != 11) {
+                showNotice("请输入 11 位手机号", "warning")
+                return@button
             }
-        )
+            GeetestDialog.showV4(
+                this, "3f7e2d848ce0cb7e7d019d621e556ce2",
+                onSuccess = { validate ->
+                    scope.launch {
+                        try {
+                            api.kuroSendSms(number, validate.toString())
+                            showNotice("验证码已发送", "success")
+                        } catch (e: Exception) {
+                            showNotice("发送失败：${e.message}", "error")
+                        }
+                    }
+                },
+                onError = { showNotice(it, "error") }
+            )
+        })
         layout.addSpace(this, 10)
         layout.addView(code)
         AlertDialog.Builder(this)
-            .setTitle("鸣潮（库街区）")
+            .setTitle("鸣潮（库洛）· 短信验证码登录")
             .setView(layout)
             .setPositiveButton("登录") { _, _ ->
                 scope.launch {
                     try {
-                        val account = api.kuroLogin(
-                            phone.text.toString().trim(),
-                            code.text.toString().trim()
+                        onAccountAdded(
+                            api.kuroLogin(phone.text.toString().trim(), code.text.toString().trim()),
+                            "鸣潮短信"
                         )
-                        store.upsert(account)
-                        toast("添加成功")
-                        refreshAccounts()
                     } catch (e: Exception) {
-                        toast("鸣潮登录失败：${e.message}")
+                        showNotice("鸣潮登录失败：${e.message}", "error")
+                        AppLogger.log("鸣潮登录失败：${e.message}")
                     }
                 }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun showAccountMenu(account: Account) {
-        AlertDialog.Builder(this)
-            .setTitle("${account.name}（${account.type}）")
-            .setItems(arrayOf("设为默认", "修改备注", "删除账号")) { _, which ->
-                when (which) {
-                    0 -> {
-                        store.selectedKey = account.key
-                        refreshAccounts()
-                    }
-                    1 -> showEditNote(account)
-                    2 -> {
-                        AlertDialog.Builder(this)
-                            .setTitle("删除账号")
-                            .setMessage("确定删除 ${account.name} 吗？")
-                            .setPositiveButton("删除") { _, _ ->
-                                store.delete(account)
-                                AppLogger.log("删除账号 ${account.name}（${account.type}）")
-                                refreshAccounts()
-                            }
-                            .setNegativeButton("取消", null)
-                            .show()
-                    }
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun showEditNote(account: Account) {
-        val layout = dialogLayout()
-        val input = Ui.editText(this, "备注", account.note)
-        layout.addView(input)
-        AlertDialog.Builder(this)
-            .setTitle("修改备注")
-            .setView(layout)
-            .setPositiveButton("保存") { _, _ ->
-                val accounts = store.accounts.map {
-                    if (it.key == account.key) it.copy(note = input.text.toString()) else it
-                }
-                store.accounts = accounts
-                refreshAccounts()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun showAdvancedSettings() {
-        val settings = store.settings
-        val layout = dialogLayout()
-        layout.addView(Ui.textView(this, "抖音 Cookie（可选）", 14f, Ui.textColor, true))
-        layout.addSpace(this, 6)
-        val cookie = Ui.editText(
-            this,
-            "抖音监视被风控时填写 live.douyin.com Cookie",
-            settings.douyinCookie,
-            password = true,
-            multiline = true
-        )
-        layout.addView(cookie)
-        layout.addSpace(this, 14)
-        layout.addView(Ui.textView(this, "B服 dispatch（可选）", 14f, Ui.textColor, true))
-        layout.addSpace(this, 6)
-        val dispatch = Ui.editText(
-            this,
-            "自备 dispatch；填写后不会请求 v6qbb",
-            settings.bh3Dispatch,
-            multiline = true
-        )
-        layout.addView(dispatch)
-        AlertDialog.Builder(this)
-            .setTitle("高级设置")
-            .setView(ScrollView(this).apply { addView(layout) })
-            .setPositiveButton("保存") { _, _ ->
-                val current = store.settings
-                current.douyinCookie = cookie.text.toString().trim()
-                current.bh3Dispatch = dispatch.text.toString().trim()
-                store.settings = current
-                toast("设置已保存")
-                AppLogger.log("高级设置已保存")
             }
             .setNegativeButton("取消", null)
             .show()

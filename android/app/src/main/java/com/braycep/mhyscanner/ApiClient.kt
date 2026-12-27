@@ -640,6 +640,8 @@ class ApiClient(private val store: AccountStore) {
             Regex("""live\.douyin\.com/(\d+)"""),
             Regex("""douyin\.com/live/(\d+)"""),
             Regex("""douyin\.com/follow/live/(\d+)"""),
+            Regex("""douyin\.com/root/live/(\d+)"""),
+            Regex("""douyin\.com/(?:[^/?#]+/)*live/(\d+)"""),
             Regex(""""roomId"\s*:\s*"?(\d+)"""),
             Regex(""""room_id"\s*:\s*"?(\d+)"""),
             Regex(""""web_rid"\s*:\s*"?(\d+)""")

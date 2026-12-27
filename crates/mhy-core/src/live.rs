@@ -16,12 +16,22 @@ pub fn parse_room_id(input: &str) -> String {
     for host in [
         "live.douyin.com/",
         "douyin.com/follow/live/",
+        "douyin.com/root/live/",
         "douyin.com/live/",
         "live.bilibili.com/",
         "live_web_rid=",
         "web_rid=",
     ] {
         if let Some(rest) = s.split(host).nth(1) {
+            let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !id.is_empty() {
+                return id;
+            }
+        }
+    }
+    // 通用：任意路径下的 /live/<数字>（如 root/live、follow/live 的新变体）
+    if s.contains("douyin.com") {
+        if let Some(rest) = s.split("/live/").nth(1) {
             let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !id.is_empty() {
                 return id;
@@ -224,6 +234,16 @@ mod tests {
         assert_eq!(
             parse_room_id(
                 "https://www.douyin.com/follow/live/648778605394?anchor_id=7663559157177992241"
+            ),
+            "648778605394"
+        );
+    }
+
+    #[test]
+    fn root_live_room_id_wins_over_anchor_id() {
+        assert_eq!(
+            parse_room_id(
+                "https://www.douyin.com/root/live/648778605394?anchor_id=7663559157177992241&is_game_live=0&r_id=f_648778605394"
             ),
             "648778605394"
         );

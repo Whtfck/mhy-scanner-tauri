@@ -4,6 +4,11 @@ use std::io::Write;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
 
 pub fn log_path() -> std::path::PathBuf {
     std::env::current_exe()
@@ -13,6 +18,9 @@ pub fn log_path() -> std::path::PathBuf {
 }
 
 pub fn log(msg: &str) {
+    if !ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let _guard = LOCK.lock();
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -12,16 +12,35 @@ use tauri::{Emitter, State};
 struct AppState {
     api: mhy_api::MhyApi,
     screen_scanning: Arc<AtomicBool>,
-    live_scanning: Arc<AtomicBool>,
-    last_ticket: Arc<std::sync::Mutex<String>>,
-    /// 识别瞬间已占用（Panda scan 成功）的二维码，确认时直接用，
-    /// 不再重复 scan——重复 scan 同一 ticket 会被服务器判为已被使用。
-    pending_qr: Arc<std::sync::Mutex<Option<PendingQr>>>,
+    /// 每条直播行一个独立监视标志：row_id -> scanning，互不影响
+    live_flows: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+    /// 每流程上次识别的 ticket，避免同一码重复触发
+    last_tickets: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// 识别瞬间已占用（Panda scan 成功）的二维码，按 ticket 存，
+    /// 确认时直接用，不再重复 scan——重复 scan 会被判为已被使用。
+    pending_qr: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
-struct PendingQr {
-    ticket: String,
-    passport_url: String,
+
+/// 监视期间保持到米哈游两个域名的连接热着：启动时预热一次，
+/// 之后每 25 秒保活，直到屏幕和直播监视都停止。
+fn start_prewarm(state: &AppState) {
+    let api = state.api.clone();
+    let screen = state.screen_scanning.clone();
+    let flows = state.live_flows.clone();
+    let any_live = move || flows.lock().unwrap().values().any(|f| f.load(Ordering::SeqCst));
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        while screen.load(Ordering::SeqCst) || any_live() {
+            tauri::async_runtime::block_on(api.prewarm());
+            for _ in 0..25 {
+                if !screen.load(Ordering::SeqCst) && !any_live() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    });
 }
 
 /// 二维码占用：识别到官服二维码的瞬间立刻发 Panda scan（与原版一致），
@@ -29,7 +48,7 @@ struct PendingQr {
 /// 返回 (是否已占用, 失败原因)。鸣潮无此接口，返回 (false, "")。
 fn occupy_qr(
     api: &mhy_api::MhyApi,
-    pending: &Arc<std::sync::Mutex<Option<PendingQr>>>,
+    pending: &Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     game: models::GameType,
     ticket: &str,
 ) -> (bool, String) {
@@ -45,10 +64,7 @@ fn occupy_qr(
                 game.label(),
                 started.elapsed().as_millis()
             ));
-            *pending.lock().unwrap() = Some(PendingQr {
-                ticket: ticket.to_string(),
-                passport_url,
-            });
+            pending.lock().unwrap().insert(ticket.to_string(), passport_url);
             (true, String::new())
         }
         Ok(_) => {
@@ -66,19 +82,16 @@ fn occupy_qr(
 
 /// 取出已占用的 passport_url（ticket 必须匹配）；没有则 None，确认时再补占用。
 fn take_pending(
-    pending: &Arc<std::sync::Mutex<Option<PendingQr>>>,
+    pending: &Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     ticket: &str,
 ) -> Option<String> {
-    let mut slot = pending.lock().unwrap();
-    match slot.as_ref() {
-        Some(p) if p.ticket == ticket => slot.take().map(|p| p.passport_url),
-        _ => None,
-    }
+    pending.lock().unwrap().remove(ticket)
 }
 
 #[tauri::command]
 fn get_config() -> AppConfig {
     let mut cfg = config::load();
+    log::set_enabled(cfg.log_enabled);
     for acc in &mut cfg.account {
         acc.access_key = secure::unprotect(&acc.access_key);
     }
@@ -87,7 +100,14 @@ fn get_config() -> AppConfig {
 
 #[tauri::command]
 fn save_config(cfg: AppConfig) -> Result<(), String> {
+    log::set_enabled(cfg.log_enabled);
     let mut stored = cfg.clone();
+    // 窗口位置由后端事件维护，前端保存时不要用旧值覆盖
+    let disk = config::load();
+    stored.window_x = disk.window_x;
+    stored.window_y = disk.window_y;
+    stored.window_width = disk.window_width;
+    stored.window_height = disk.window_height;
     for acc in &mut stored.account {
         acc.access_key = secure::protect(&acc.access_key);
     }
@@ -193,29 +213,36 @@ async fn cookie_login(state: State<'_, AppState>, cookie: String) -> Result<Acco
 /// 前端确认后调用 confirm_login。auto_login 时前端可直接确认。
 #[tauri::command]
 fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
-    log::log("start_screen_scan");
-    *state.last_ticket.lock().unwrap() = String::new();
+    log::log("屏幕 开始监视");
+    state.last_tickets.lock().unwrap().remove("screen");
     if state.screen_scanning.swap(true, Ordering::SeqCst) {
         return;
     }
+    start_prewarm(&state);
     let scanning = state.screen_scanning.clone();
-    let last_ticket = state.last_ticket.clone();
+    let last_tickets = state.last_tickets.clone();
     let api = state.api.clone();
     let pending_qr = state.pending_qr.clone();
     std::thread::spawn(move || {
         while scanning.load(Ordering::SeqCst) {
             if let Some((game, ticket)) = screen::scan_screen_once() {
                 let fresh = {
-                    let mut last = last_ticket.lock().unwrap();
-                    if *last == ticket { false } else { *last = ticket.clone(); true }
+                    let mut map = last_tickets.lock().unwrap();
+                    if map.get("screen").map(|t| t.as_str()) == Some(ticket.as_str()) {
+                        false
+                    } else {
+                        map.insert("screen".into(), ticket.clone());
+                        true
+                    }
                 };
                 if fresh {
-                    log::log(&format!("屏幕二维码识别成功 game={} ticket={ticket}", game.label()));
+                    log::log(&format!("屏幕 二维码识别成功 game={} ticket={ticket}", game.label()));
                     // 先占用再通知前端：弹窗/确认再慢，ticket 也已经是我们的
                     let (occupied, occupy_error) = occupy_qr(&api, &pending_qr, game, &ticket);
                     let _ = app.emit(
                         "qr-found",
                         serde_json::json!({
+                            "flow": "screen",
                             "game": game.label(),
                             "gameId": game as i64,
                             "ticket": ticket,
@@ -237,7 +264,9 @@ fn start_screen_scan(app: tauri::AppHandle, state: State<'_, AppState>) {
 fn stop_scan(state: State<'_, AppState>) {
     log::log("停止全部监视");
     state.screen_scanning.store(false, Ordering::SeqCst);
-    state.live_scanning.store(false, Ordering::SeqCst);
+    for flag in state.live_flows.lock().unwrap().values() {
+        flag.store(false, Ordering::SeqCst);
+    }
 }
 
 #[tauri::command]
@@ -247,9 +276,11 @@ fn stop_screen_scan(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn stop_live_scan(state: State<'_, AppState>) {
-    log::log("停止直播监视");
-    state.live_scanning.store(false, Ordering::SeqCst);
+fn stop_live_scan(state: State<'_, AppState>, row_id: String) {
+    log::log(&format!("直播行{row_id} 停止监视"));
+    if let Some(flag) = state.live_flows.lock().unwrap().get(&row_id) {
+        flag.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 官服确认登录：Panda scan -> passport scan -> confirm
@@ -341,75 +372,103 @@ async fn sms_send_code(
     Ok(serde_json::json!({ "retcode": code, "geetest": geetest }))
 }
 
-/// 开始监视直播间：解析流地址 -> FFmpeg 拉流 -> 逐帧识别
+/// 开始监视一条直播行：解析流地址 -> FFmpeg 拉流 -> 逐帧识别。
+/// 每行独立标志与状态，命中/失败只停自己，不影响屏幕和其他行。
 #[tauri::command]
 async fn start_live_scan(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    row_id: String,
     platform: String,
     room_id: String,
 ) -> Result<(), String> {
-    if state.live_scanning.swap(true, Ordering::SeqCst) {
-        return Ok(());
-    }
-    log::log(&format!("start_live_scan platform={platform} room={room_id}"));
-    *state.last_ticket.lock().unwrap() = String::new();
+    let scanning = {
+        let mut flows = state.live_flows.lock().unwrap();
+        if let Some(flag) = flows.get(&row_id) {
+            if flag.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+        let flag = Arc::new(AtomicBool::new(true));
+        flows.insert(row_id.clone(), flag.clone());
+        flag
+    };
+    start_prewarm(&state);
+    log::log(&format!("直播行{row_id} 开始监视 platform={platform} room={room_id}"));
+    state.last_tickets.lock().unwrap().remove(&row_id);
     let client = reqwest_client();
-    let (status, urls) = if platform == "douyin" {
+    let resolved = if platform == "douyin" {
         live::douyin_stream_url(&client, &room_id, &get_config().douyin_cookie).await
     } else {
         live::bilibili_stream_url(&client, &room_id).await
-    }
-    .map_err(|e| {
-        state.live_scanning.store(false, Ordering::SeqCst);
-        e.to_string()
-    })?;
-    log::log(&format!("直播拉流地址获取成功 status={status:?}"));
+    };
+    let (status, urls) = match resolved {
+        Ok(v) => v,
+        Err(e) => {
+            scanning.store(false, Ordering::SeqCst);
+            log::log(&format!("直播行{row_id} 解析失败: {e}"));
+            return Err(e.to_string());
+        }
+    };
+    log::log(&format!("直播行{row_id} 拉流地址获取成功 status={status:?}"));
     if status != live::LiveStatus::Normal {
-        state.live_scanning.store(false, Ordering::SeqCst);
-        return Err(format!("直播间状态异常: {status:?}"));
+        scanning.store(false, Ordering::SeqCst);
+        let msg = match status {
+            live::LiveStatus::NotLive => "直播间未开播".to_string(),
+            live::LiveStatus::Absent => "直播间不存在".to_string(),
+            _ => format!("直播间状态异常: {status:?}"),
+        };
+        return Err(msg);
     }
-    let scanning = state.live_scanning.clone();
-    let last_ticket = state.last_ticket.clone();
+    let last_tickets = state.last_tickets.clone();
     let api = state.api.clone();
     let pending_qr = state.pending_qr.clone();
     std::thread::spawn(move || {
         let mut result = Ok((false, 0u64));
         for (i, url) in urls.iter().enumerate() {
             if !scanning.load(Ordering::SeqCst) { break; }
-            log::log(&format!("尝试拉流地址 {}/{}", i + 1, urls.len()));
+            log::log(&format!("直播行{row_id} 尝试拉流地址 {}/{}", i + 1, urls.len()));
+            let row = row_id.clone();
             result = stream::run_ffmpeg_stream(url, get_config().live_scan_fps, scanning.clone(), |frame, w, h| {
-            if let Some((game, ticket)) = screen::decode_bgr_frame(frame, w, h) {
-                let fresh = {
-                    let mut last = last_ticket.lock().unwrap();
-                    if *last == ticket { false } else { *last = ticket.clone(); true }
-                };
-                if fresh {
-                    log::log(&format!("直播二维码识别成功 game={} ticket={ticket}", game.label()));
-                    let (occupied, occupy_error) = occupy_qr(&api, &pending_qr, game, &ticket);
-                    let _ = app.emit(
-                        "qr-found",
-                        serde_json::json!({
-                            "game": game.label(), "gameId": game as i64, "ticket": ticket,
-                            "occupied": occupied, "occupyError": occupy_error
-                        }),
-                    );
-                    return false;
+                if let Some((game, ticket)) = screen::decode_bgr_frame(frame, w, h) {
+                    let fresh = {
+                        let mut map = last_tickets.lock().unwrap();
+                        if map.get(&row).map(|t| t.as_str()) == Some(ticket.as_str()) {
+                            false
+                        } else {
+                            map.insert(row.clone(), ticket.clone());
+                            true
+                        }
+                    };
+                    if fresh {
+                        log::log(&format!("直播行{row} 二维码识别成功 game={} ticket={ticket}", game.label()));
+                        let (occupied, occupy_error) = occupy_qr(&api, &pending_qr, game, &ticket);
+                        let _ = app.emit(
+                            "qr-found",
+                            serde_json::json!({
+                                "flow": row, "game": game.label(), "gameId": game as i64,
+                                "ticket": ticket, "occupied": occupied, "occupyError": occupy_error
+                            }),
+                        );
+                        return false;
+                    }
                 }
-            }
-            true
+                true
             });
             match &result {
-                Ok((true, _)) => break,               // 命中或用户停止
-                Ok((false, frames)) if *frames > 0 => break, // 拉到过帧后中断
-                Ok((false, _)) => log::log("该地址未拉到帧，换下一个"),
-                Err(e) => log::log(&format!("拉流错误: {e}")),
+                Ok((true, _)) => break,
+                Ok((false, frames)) if *frames > 0 => break,
+                Ok((false, _)) => log::log(&format!("直播行{row_id} 该地址未拉到帧，换下一个")),
+                Err(e) => log::log(&format!("直播行{row_id} 拉流错误: {e}")),
             }
         }
-        if let Ok((false, _)) = result {
-            let _ = app.emit("live-stopped", ());
+        let was_scanning = scanning.swap(false, Ordering::SeqCst);
+        if was_scanning {
+            if let Ok((false, _)) = result {
+                log::log(&format!("直播行{row_id} 拉流中断"));
+                let _ = app.emit("live-stopped", serde_json::json!({ "flow": row_id }));
+            }
         }
-        scanning.store(false, Ordering::SeqCst);
     });
     Ok(())
 }
@@ -535,21 +594,115 @@ fn log_event(msg: String) {
 fn open_log() -> Result<String, String> {
     let path = log::log_path();
     log::log("open_log");
+    // 用系统默认应用打开，不指定具体程序
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(&path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
     }
     Ok(path.to_string_lossy().into_owned())
 }
 
+#[tauri::command]
+fn read_log() -> String {
+    let text = std::fs::read_to_string(log::log_path()).unwrap_or_default();
+    // 只回最后 500 行，避免日志过大卡界面
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(500);
+    lines[start..].join("\n")
+}
+
+#[tauri::command]
+fn clear_log() {
+    let _ = std::fs::write(log::log_path(), "");
+    log::log("日志已清空");
+}
+
+#[tauri::command]
+fn set_always_on_top(app: tauri::AppHandle, on: bool) {
+    use tauri::Manager;
+    log::log(&format!("窗口置顶={on}"));
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(on);
+    }
+}
+
+fn save_window_state(pos: Option<tauri::PhysicalPosition<i32>>, size: Option<tauri::PhysicalSize<u32>>) {
+    use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now.saturating_sub(LAST.load(AOrd::SeqCst)) < 400 {
+        return;
+    }
+    LAST.store(now, AOrd::SeqCst);
+    let mut cfg = config::load();
+    if !cfg.remember_window {
+        return;
+    }
+    if let Some(p) = pos {
+        cfg.window_x = p.x;
+        cfg.window_y = p.y;
+    }
+    if let Some(sz) = size {
+        if sz.width < 200 || sz.height < 200 {
+            return;
+        }
+        cfg.window_width = sz.width;
+        cfg.window_height = sz.height;
+    }
+    let _ = config::save(&cfg);
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            use tauri::Manager;
+            let cfg = config::load();
+            log::set_enabled(cfg.log_enabled);
+            if cfg.remember_window && cfg.window_width >= 200 && cfg.window_height >= 200 {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_size(tauri::PhysicalSize::new(cfg.window_width, cfg.window_height));
+                    let _ = win.set_position(tauri::PhysicalPosition::new(cfg.window_x, cfg.window_y));
+                    log::log(&format!(
+                        "恢复窗口位置 x={} y={} {}x{}",
+                        cfg.window_x, cfg.window_y, cfg.window_width, cfg.window_height
+                    ));
+                }
+            }
+            if cfg.pin_top {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_always_on_top(true);
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|_win, event| match event {
+            tauri::WindowEvent::Moved(pos) => save_window_state(Some(*pos), None),
+            tauri::WindowEvent::Resized(size) => save_window_state(None, Some(*size)),
+            _ => {}
+        })
         .manage(AppState {
             api: mhy_api::MhyApi::new(),
             screen_scanning: Arc::new(AtomicBool::new(false)),
-            live_scanning: Arc::new(AtomicBool::new(false)),
-            last_ticket: Arc::new(std::sync::Mutex::new(String::new())),
-            pending_qr: Arc::new(std::sync::Mutex::new(None)),
+            live_flows: Default::default(),
+            last_tickets: Default::default(),
+            pending_qr: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -570,6 +723,9 @@ pub fn run() {
             start_live_scan,
             confirm_bh3_bili,
             open_log,
+            read_log,
+            clear_log,
+            set_always_on_top,
             log_event,
             kuro_sms_send,
             kuro_login,

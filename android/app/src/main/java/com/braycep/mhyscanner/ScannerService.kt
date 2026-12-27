@@ -47,9 +47,18 @@ class ScannerService : Service() {
     private lateinit var api: ApiClient
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val decodeExecutor = Executors.newSingleThreadExecutor()
-    private val handlingQr = AtomicBoolean(false)
-    @Volatile private var lastTicket = ""
-    @Volatile private var lastTicketAt = 0L
+    private val screenHandling = AtomicBoolean(false)
+    @Volatile private var screenAccountKey = ""
+    private val lastTickets = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private val handlingFlows = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private class LiveFlow(
+        val rowNo: Int,
+        val accountKey: String,
+        @Volatile var decoder: FlvLiveDecoder? = null,
+        @Volatile var job: kotlinx.coroutines.Job? = null
+    )
+    private val liveFlows = java.util.concurrent.ConcurrentHashMap<String, LiveFlow>()
     @Volatile private var lastScreenDecodeAt = 0L
     private val screenDecoding = AtomicBoolean(false)
     @Volatile private var screenFramesReceived = 0L
@@ -64,7 +73,6 @@ class ScannerService : Service() {
     @Volatile private var captureWidth = 0
     @Volatile private var captureHeight = 0
     @Volatile private var captureDensity = 0
-    private var liveDecoder: FlvLiveDecoder? = null
     private var overlayView: TextView? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -75,6 +83,7 @@ class ScannerService : Service() {
         super.onCreate()
         AppLogger.init(this)
         store = AccountStore(this)
+        AppLogger.enabled = store.settings.logEnabled
         api = ApiClient(store)
         createNotificationChannel()
         AppLogger.log("ScannerService 创建")
@@ -89,65 +98,74 @@ class ScannerService : Service() {
                 @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
                 if (resultCode == Activity.RESULT_OK && data != null) {
-                    startScreen(resultCode, data)
+                    startScreen(
+                        resultCode, data,
+                        intent.getStringExtra(EXTRA_ACCOUNT_KEY).orEmpty()
+                    )
                 } else {
+                    ScannerState.setFlow(ScannerState.SCREEN, status = "启动失败", running = false)
+                    ScannerState.notify("屏幕扫码开启失败：未获得屏幕采集授权", "error")
                     notifyUser("屏幕采集授权失败", "未获得 MediaProjection 授权")
-                    updateState(status = "屏幕采集授权失败")
                     stopIfIdle()
                 }
             }
             ACTION_START_LIVE -> {
-                val input = intent.getStringExtra(EXTRA_LIVE_INPUT).orEmpty()
-                val platform = intent.getStringExtra(EXTRA_PLATFORM)
-                startLive(input, platform)
+                startLive(
+                    rowId = intent.getStringExtra(EXTRA_ROW_ID).orEmpty(),
+                    rowNo = intent.getIntExtra(EXTRA_ROW_NO, 0),
+                    accountKey = intent.getStringExtra(EXTRA_ACCOUNT_KEY).orEmpty(),
+                    input = intent.getStringExtra(EXTRA_LIVE_INPUT).orEmpty(),
+                    platform = intent.getStringExtra(EXTRA_PLATFORM)
+                )
             }
             ACTION_STOP_SCREEN -> {
-                stopScreen("已停止屏幕监视")
+                stopScreen(notifyDetail = true)
                 stopIfIdle()
             }
             ACTION_STOP_LIVE -> {
-                stopLive("已停止直播监视")
+                val rowId = intent.getStringExtra(EXTRA_ROW_ID).orEmpty()
+                if (rowId.isBlank()) stopAllLive() else stopLive(rowId, notifyDetail = true)
                 stopIfIdle()
             }
             ACTION_STOP_ALL -> {
-                stopScreen("已停止全部监视")
-                stopLive("已停止全部监视")
+                stopScreen(notifyDetail = false)
+                stopAllLive()
+                ScannerState.notify("已停止全部监视", "info")
                 stopSelf()
             }
-            else -> {
-                ensureForeground()
-                updateState(status = "监视服务已启动")
-            }
+            else -> ensureForeground()
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
         stopScreenInternal()
-        stopLiveInternal()
+        liveFlows.values.forEach { runCatching { it.decoder?.stop() }; it.job?.cancel() }
+        liveFlows.clear()
         removeOverlay()
         releaseWakeLock()
-        ScannerState.update(screen = false, live = false, newStatus = "待机", newLiveLabel = "")
+        ScannerState.setFlow(ScannerState.SCREEN, running = false)
         scope.cancel()
         decodeExecutor.shutdownNow()
         AppLogger.log("ScannerService 销毁")
         super.onDestroy()
     }
 
-    private fun startScreen(resultCode: Int, data: Intent) {
+    private fun startScreen(resultCode: Int, data: Intent, accountKey: String) {
         overlayOverrideText = null
         overlayOverrideColor = null
         if (ScannerState.screenScanning) {
-            updateState(status = "屏幕监视已在运行")
+            AppLogger.log("屏幕 已在监控中，忽略重复开启")
             return
         }
-        clearDedup()
+        screenAccountKey = accountKey
+        clearDedup(ScannerState.SCREEN)
         screenFramesReceived = 0
         screenFramesDecoded = 0
         lastScreenStatsAt = 0
         screenDecoding.set(false)
         // Android 14+ 要求先以 mediaProjection 类型进入前台，再获取 projection。
-        ScannerState.update(screen = true, newStatus = "正在启动屏幕监视…")
+        ScannerState.setFlow(ScannerState.SCREEN, status = "监控中", running = true)
         ensureForeground()
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
@@ -157,7 +175,7 @@ class ScannerService : Service() {
             mediaProjection.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     AppLogger.log("MediaProjection 已停止")
-                    stopScreen("屏幕采集已停止")
+                    stopScreen(notifyDetail = true)
                     stopIfIdle()
                 }
             }, Handler(mainLooper))
@@ -188,13 +206,15 @@ class ScannerService : Service() {
             )
             acquireWakeLock()
             showOverlay()
-            updateState(screen = true, status = "正在监视屏幕，等待游戏二维码出现…")
+            ScannerState.setFlow(ScannerState.SCREEN, status = "监控中", running = true)
             ensureForeground()
-            AppLogger.log("屏幕监视启动 ${width}x$height dpi=$density")
+            AppLogger.log("屏幕 开始监控 ${width}x$height dpi=$density")
+            ScannerState.notify("开始屏幕扫码", "info")
         } catch (e: Exception) {
-            AppLogger.log("启动屏幕监视失败：${e.message}")
+            AppLogger.log("屏幕 启动失败：${e.message}")
             stopScreenInternal()
-            updateState(screen = false, status = "启动屏幕监视失败：${e.message}")
+            ScannerState.setFlow(ScannerState.SCREEN, status = "启动失败", running = false)
+            ScannerState.notify("屏幕扫码开启失败：${e.message}", "error")
             notifyUser("启动屏幕监视失败", e.message.orEmpty())
             stopIfIdle()
         }
@@ -213,12 +233,11 @@ class ScannerService : Service() {
                         "屏幕监视帧统计 received=$screenFramesReceived decoded=$screenFramesDecoded " +
                             "size=${image.width}x${image.height}"
                     )
-                    updateState(status = "正在监视屏幕，已接收 $screenFramesReceived 帧…")
                     scope.launch { maybeResizeCapture() }
                 }
                 // 解码忙时直接丢弃旧帧，避免 ImageReader 的 3 个缓冲区被队列占满后不再送新帧。
-                val intervalMs = store.settings.screenScanIntervalMs.coerceIn(50, 5000)
-                if (now - lastScreenDecodeAt < intervalMs || handlingQr.get() ||
+                val intervalMs = store.settings.screenScanIntervalMs.coerceIn(10, 5000)
+                if (now - lastScreenDecodeAt < intervalMs || screenHandling.get() ||
                     !screenDecoding.compareAndSet(false, true)
                 ) {
                     image.close()
@@ -229,7 +248,7 @@ class ScannerService : Service() {
                     try {
                         screenFramesDecoded++
                         QrDecoder.decodeRgbaImage(image)?.let { qr ->
-                            handleQr(qr, "屏幕")
+                            handleQr(qr, ScannerState.SCREEN, screenAccountKey, 0)
                         }
                     } catch (e: Exception) {
                         AppLogger.log("屏幕帧识别异常：${e.message}")
@@ -265,161 +284,214 @@ class ScannerService : Service() {
         runCatching { oldReader?.close() }
     }
 
-    private fun startLive(input: String, platform: String?) {
+    private fun startLive(
+        rowId: String,
+        rowNo: Int,
+        accountKey: String,
+        input: String,
+        platform: String?
+    ) {
+        if (rowId.isBlank()) return
         overlayOverrideText = null
         overlayOverrideColor = null
-        if (input.isBlank()) {
-            notifyUser("直播监视失败", "直播链接为空")
+        if (input.isBlank() || LiveLink.detectPlatform(input) == null) {
+            ScannerState.setFlow(rowId, status = "地址错误", running = false, rowNo = rowNo)
+            ScannerState.notify("第${rowNo}行开启失败：地址无法识别，请粘贴抖音/B站直播间地址", "error")
+            AppLogger.log("直播行$rowNo 地址无法识别，拦截开启")
             return
         }
-        clearDedup()
-        stopLiveInternal()
-        ScannerState.update(
-            live = true,
-            newStatus = "正在解析直播分享链接…",
-            newLiveLabel = input.take(80)
-        )
+        if (store.accounts.none { it.key == accountKey }) {
+            ScannerState.setFlow(rowId, status = "未选账号", running = false, rowNo = rowNo)
+            ScannerState.notify("第${rowNo}行开启失败：未选择账号", "error")
+            AppLogger.log("直播行$rowNo 未选账号，拦截开启")
+            return
+        }
+        if (liveFlows.containsKey(rowId)) {
+            AppLogger.log("直播行$rowNo 已在监控中，忽略重复开启")
+            return
+        }
+        clearDedup(rowId)
+        val flow = LiveFlow(rowNo, accountKey)
+        liveFlows[rowId] = flow
+        ScannerState.setFlow(rowId, status = "监控中", running = true, rowNo = rowNo)
         ensureForeground()
         acquireWakeLock()
         showOverlay()
-        scope.launch {
+        updateOverlay()
+        AppLogger.log("直播行$rowNo 开始监控 platform=${platform ?: LiveLink.detectPlatform(input)}")
+        ScannerState.notify("开始直播监控（第${rowNo}行）", "info")
+        flow.job = scope.launch {
             try {
                 val target = api.resolveLive(input, platform)
-                if (!ScannerState.liveScanning) return@launch
-                val label = "${if (target.platform == "bilibili") "B站" else "抖音"}直播间 ${target.roomId}"
-                updateState(live = true, status = "正在连接$label…", liveLabel = label)
-                ensureForeground()
+                if (!liveFlows.containsKey(rowId)) return@launch
+                AppLogger.log(
+                    "直播行$rowNo 解析成功 ${if (target.platform == "bilibili") "B站" else "抖音"}" +
+                        "直播间 ${target.roomId}"
+                )
                 val decoder = FlvLiveDecoder(
                     urls = target.urls,
                     platform = target.platform,
-                    onQr = { qr -> handleQr(qr, "直播") },
+                    onQr = { qr -> handleQr(qr, rowId, accountKey, rowNo) },
                     onStatus = { message ->
-                        scope.launch {
-                            if (ScannerState.liveScanning) {
-                                updateState(live = true, status = message)
-                                ensureForeground()
-                            }
-                        }
+                        AppLogger.log("直播行$rowNo $message")
                     },
                     onEnded = { error ->
                         scope.launch {
-                            if (ScannerState.liveScanning && !handlingQr.get()) {
-                                val message = error?.let { "直播流已中断：$it" }
+                            if (liveFlows.containsKey(rowId) && rowId !in handlingFlows) {
+                                val detail = error?.let { "直播流已中断：$it" }
                                     ?: "直播流已结束或直播间未开播"
-                                AppLogger.log(message)
-                                stopLive(message)
-                                notifyUser("直播监视已停止", message)
+                                AppLogger.log("直播行$rowNo $detail")
+                                stopLiveFlow(rowId, status = "拉流中断")
+                                ScannerState.notify("第${rowNo}行直播监控失败：$detail", "error")
+                                notifyUser("直播监视已停止", "第${rowNo}行：$detail")
                                 stopIfIdle()
                             }
                         }
                     }
                 )
-                liveDecoder = decoder
+                flow.decoder = decoder
                 decoder.start()
             } catch (e: Exception) {
-                AppLogger.log("启动直播监视失败：${e.message}")
-                stopLive("直播解析失败：${e.message}")
-                notifyUser("直播解析失败", e.message.orEmpty())
-                stopIfIdle()
+                if (liveFlows.containsKey(rowId)) {
+                    AppLogger.log("直播行$rowNo 启动失败：${e.message}")
+                    stopLiveFlow(rowId, status = "启动失败")
+                    ScannerState.notify("第${rowNo}行直播监控失败：${e.message}", "error")
+                    notifyUser("直播解析失败", "第${rowNo}行：${e.message.orEmpty()}")
+                    stopIfIdle()
+                }
             }
         }
     }
 
-    private fun handleQr(qr: GameQr, source: String) {
+    private fun flowLabel(flowId: String, rowNo: Int): String =
+        if (flowId == ScannerState.SCREEN) "屏幕扫码" else "第${rowNo}行"
+
+    private fun logPrefix(flowId: String, rowNo: Int): String =
+        if (flowId == ScannerState.SCREEN) "屏幕" else "直播行$rowNo"
+
+    private fun failFlow(flowId: String, rowNo: Int, status: String, detail: String) {
+        ScannerState.setFlow(flowId, status = status, running = false, rowNo = rowNo)
+        ScannerState.notify("${flowLabel(flowId, rowNo)}扫码失败：$detail", "error")
+        AppLogger.log("${logPrefix(flowId, rowNo)} 失败：$detail")
+        setOverlayResult("✕ 扫码失败", Ui.danger)
+        notifyUser("扫码失败", "${flowLabel(flowId, rowNo)}：$detail")
+    }
+
+    private fun handleQr(qr: GameQr, flowId: String, accountKey: String, rowNo: Int) {
         val now = System.currentTimeMillis()
-        synchronized(this) {
-            if (qr.ticket == lastTicket && now - lastTicketAt < 30_000) return
-            lastTicket = qr.ticket
-            lastTicketAt = now
+        val last = lastTickets[flowId]
+        if (last != null && last.first == qr.ticket && now - last.second < 30_000) return
+        lastTickets[flowId] = qr.ticket to now
+        if (!handlingFlows.add(flowId)) return
+        if (flowId == ScannerState.SCREEN) screenHandling.set(true)
+        val label = flowLabel(flowId, rowNo)
+        val prefix = logPrefix(flowId, rowNo)
+        AppLogger.log("$prefix 二维码识别成功 game=${qr.gameName} ticket=${qr.ticket}")
+        // 只停自己这条流程，其他流程继续监控
+        if (flowId == ScannerState.SCREEN) {
+            stopScreenInternal()
+            ScannerState.setFlow(flowId, status = "确认中", running = false)
+        } else {
+            liveFlows.remove(flowId)?.let {
+                runCatching { it.decoder?.stop() }
+                it.job?.cancel()
+            }
+            ScannerState.setFlow(flowId, status = "确认中", running = false, rowNo = rowNo)
         }
-        if (!handlingQr.compareAndSet(false, true)) return
-        AppLogger.log("$source 二维码识别成功 game=${qr.gameName} ticket=${qr.ticket}")
-        // 与 PC 一致：任一监视命中后停止两边，避免重复确认。
-        stopScreenInternal()
-        stopLiveInternal()
-        ScannerState.update(
-            screen = false,
-            live = false,
-            newStatus = "识别到${qr.gameName}二维码，正在处理…",
-            newLiveLabel = ""
-        )
-        releaseWakeLock()
         showOverlay()
         setOverlayResult("◌ 识别成功，确认中…", Ui.warning)
         ensureForeground()
 
         // 先占用二维码，再做账号匹配/手动确认：确认再慢，ticket 也已经是我们的。
         scope.launch {
-            val (occupied, occupyError) = runCatching { api.occupyQr(qr) }
-                .getOrElse { false to "二维码占用异常：${it.message}" }
-            if (occupyError.isNotBlank()) {
-                updateState(status = occupyError)
-                setOverlayResult("✕ 占用失败", Ui.danger)
-                notifyUser("二维码占用失败", occupyError)
-                handlingQr.set(false)
-                finishWithOverlayDelay()
-                return@launch
-            }
-            if (occupied) {
-                setOverlayResult("◌ 已占用，确认中…", Ui.warning)
-            }
-            val account = QrParser.accountForGame(
-                store.accounts,
-                store.selectedKey,
-                qr.gameId
-            )
-            if (account == null) {
-                handlingQr.set(false)
-                val message = "识别到${qr.gameName}二维码，但没有对应账号，请先导入或添加"
-                updateState(status = message)
-                setOverlayResult("✕ 没有对应账号", Ui.danger)
-                notifyUser("没有对应账号", message, openMain = true)
-                finishWithOverlayDelay()
-                return@launch
-            }
-            AppLogger.log("自动匹配账号 ${account.name}（${account.type}）登录${qr.gameName}")
-            if (!store.settings.autoLogin) {
-                handlingQr.set(false)
-                updateState(status = "等待确认登录${qr.gameName}")
-                setOverlayResult("⚠ 等待确认登录", Ui.warning)
-                openConfirm(account, qr, smsMode = false)
-                finishWithOverlayDelay()
-                return@launch
-            }
             try {
+                val (occupied, occupyError) = runCatching { api.occupyQr(qr) }
+                    .getOrElse { false to "二维码占用异常：${it.message}" }
+                if (occupyError.isNotBlank()) {
+                    failFlow(flowId, rowNo, "扫码失败",
+                        occupyError.replace(Regex("^二维码占用失败：?"), ""))
+                    return@launch
+                }
+                if (occupied) {
+                    AppLogger.log("$prefix 二维码占用成功")
+                    setOverlayResult("◌ 已占用，确认中…", Ui.warning)
+                }
+                val accounts = store.accounts
+                val account: Account?
+                if (flowId == ScannerState.SCREEN && accountKey.isBlank()) {
+                    val defaultKey = store.settings.defaultAccounts[qr.gameName]
+                    account = accounts.firstOrNull { it.key == defaultKey }
+                    if (account == null) {
+                        failFlow(flowId, rowNo, "未设默认", "未设置${qr.gameName}默认账号")
+                        return@launch
+                    }
+                } else {
+                    account = accounts.firstOrNull { it.key == accountKey }
+                    if (account == null) {
+                        failFlow(flowId, rowNo, "未选账号", "未选择账号")
+                        return@launch
+                    }
+                }
+                if (!Games.compatible(account, qr.gameId)) {
+                    failFlow(flowId, rowNo, "扫码失败",
+                        "类型不一致（扫到${qr.gameName}，账号为${account.type}）")
+                    return@launch
+                }
+                AppLogger.log("$prefix 使用账号 ${account.name}（${account.type}）登录${qr.gameName}")
+                if (!store.settings.autoLogin) {
+                    ScannerState.setFlow(flowId, status = "确认中", running = false, rowNo = rowNo)
+                    setOverlayResult("⚠ 等待确认登录", Ui.warning)
+                    ScannerState.notify("${label}识别到${qr.gameName}二维码，等待确认", "warning")
+                    openConfirm(account, qr, smsMode = false, flowId, rowNo)
+                    return@launch
+                }
                 val result = api.confirm(account, qr, autoLogin = true)
                 when {
                     result.success -> {
-                        val message = "${qr.gameName}扫码成功"
-                        updateState(status = message)
-                        setOverlayResult("✓ 扫码成功", Ui.accent)
+                        ScannerState.setFlow(flowId, status = "登录成功", running = false, rowNo = rowNo)
+                        AppLogger.log("$prefix 登录成功 game=${qr.gameName} account=${account.name}")
+                        setOverlayResult("✓ 登录成功", Ui.accent)
                         vibrate()
-                        toast(message)
-                        notifyUser(message, "账号：${account.name}")
+                        ScannerState.notify("登录成功（$label）：${qr.gameName} ${account.name}", "success")
+                        toast("登录成功（$label）：${qr.gameName} ${account.name}")
+                        notifyUser("登录成功", "$label：${qr.gameName} ${account.name}")
                     }
                     result.needSms -> {
                         runCatching { api.kuroSendScanSms(account) }
-                        updateState(status = "鸣潮需要短信验证码")
+                        ScannerState.setFlow(flowId, status = "需验证码", running = false, rowNo = rowNo)
+                        AppLogger.log("$prefix 需要短信验证码，已发送")
                         setOverlayResult("⚠ 需要短信验证码", Ui.warning)
-                        notifyUser("鸣潮需要短信验证码", "验证码已发送，点击输入")
-                        openConfirm(account, qr, smsMode = true)
+                        ScannerState.notify("${label}需要短信验证码，已发送", "warning")
+                        notifyUser("鸣潮需要短信验证码", "$label：验证码已发送，点击输入")
+                        openConfirm(account, qr, smsMode = true, flowId, rowNo)
                     }
-                    else -> {
-                        val message = "${qr.gameName}扫码确认失败：${result.message}"
-                        updateState(status = message)
-                        setOverlayResult("✕ 扫码失败", Ui.danger)
-                        notifyUser("扫码确认失败", message)
-                    }
+                    else -> failFlow(flowId, rowNo, "扫码失败", result.message)
                 }
             } catch (e: Exception) {
-                val message = "扫码确认异常：${e.message}"
-                AppLogger.log(message)
-                updateState(status = message)
-                setOverlayResult("✕ 扫码失败", Ui.danger)
-                notifyUser("扫码确认异常", e.message.orEmpty())
+                failFlow(flowId, rowNo, "扫码失败", e.message.orEmpty())
             } finally {
-                handlingQr.set(false)
-                finishWithOverlayDelay()
+                handlingFlows.remove(flowId)
+                if (flowId == ScannerState.SCREEN) screenHandling.set(false)
+                finishFlow()
+            }
+        }
+    }
+
+    /** 一条流程结束：还有其他流程在跑就保留服务/悬浮窗，否则保留结果胶囊 3 秒后关闭 */
+    private fun finishFlow() {
+        if (ScannerState.scanning) {
+            updateOverlay()
+            ensureForeground()
+            return
+        }
+        scope.launch {
+            delay(3000)
+            if (!ScannerState.scanning && handlingFlows.isEmpty()) {
+                overlayOverrideText = null
+                overlayOverrideColor = null
+                removeOverlay()
+                releaseWakeLock()
+                stopSelf()
             }
         }
     }
@@ -432,19 +504,9 @@ class ScannerService : Service() {
         AppLogger.log("悬浮胶囊状态：$text")
     }
 
-    private fun finishWithOverlayDelay() {
-        // 监视已经停止；保留结果胶囊 3 秒再关闭服务和悬浮窗。
-        scope.launch {
-            delay(3000)
-            overlayOverrideText = null
-            overlayOverrideColor = null
-            removeOverlay()
-            releaseWakeLock()
-            stopSelf()
-        }
-    }
-
-    private fun openConfirm(account: Account, qr: GameQr, smsMode: Boolean) {
+    private fun openConfirm(
+        account: Account, qr: GameQr, smsMode: Boolean, flowId: String, rowNo: Int
+    ) {
         val intent = Intent(this, ConfirmActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(ConfirmActivity.EXTRA_ACCOUNT_KEY, account.key)
@@ -453,38 +515,61 @@ class ScannerService : Service() {
             putExtra(ConfirmActivity.EXTRA_TICKET, qr.ticket)
             putExtra(ConfirmActivity.EXTRA_RAW_TEXT, qr.rawText)
             putExtra(ConfirmActivity.EXTRA_SMS_MODE, smsMode)
+            putExtra(ConfirmActivity.EXTRA_FLOW_ID, flowId)
+            putExtra(ConfirmActivity.EXTRA_ROW_NO, rowNo)
         }
         runCatching { startActivity(intent) }
             .onFailure {
-                AppLogger.log("打开确认页失败：${it.message}")
+                AppLogger.log("${logPrefix(flowId, rowNo)} 打开确认页失败：${it.message}")
                 notifyUser("等待确认登录", "点击通知打开确认页", confirmIntent = intent)
             }
     }
 
-    private fun stopScreen(status: String) {
+    private fun stopScreen(notifyDetail: Boolean) {
+        val wasRunning = ScannerState.screenScanning
         stopScreenInternal()
-        updateState(screen = false, status = status)
-        if (!ScannerState.liveScanning) {
-            removeOverlay()
-            releaseWakeLock()
-        } else {
-            updateOverlay()
-            ensureForeground()
-        }
-        AppLogger.log(status)
+        ScannerState.setFlow(ScannerState.SCREEN, status = "未开始", running = false)
+        AppLogger.log("屏幕 停止监控")
+        if (notifyDetail && wasRunning) ScannerState.notify("停止屏幕扫码", "info")
+        afterStop()
     }
 
-    private fun stopLive(status: String) {
-        stopLiveInternal()
-        updateState(live = false, status = status, liveLabel = "")
-        if (!ScannerState.screenScanning) {
+    private fun stopLive(rowId: String, notifyDetail: Boolean) {
+        val flow = liveFlows[rowId]
+        stopLiveFlow(rowId, status = "未开始")
+        if (flow != null) {
+            AppLogger.log("直播行${flow.rowNo} 停止监控")
+            if (notifyDetail) {
+                ScannerState.notify("停止直播监控（第${flow.rowNo}行）", "info")
+            }
+        }
+        afterStop()
+    }
+
+    private fun stopAllLive() {
+        liveFlows.keys.toList().forEach { stopLiveFlow(it, status = "未开始") }
+        AppLogger.log("直播 停止全部行")
+        afterStop()
+    }
+
+    private fun stopLiveFlow(rowId: String, status: String) {
+        val flow = liveFlows.remove(rowId)
+        runCatching { flow?.decoder?.stop() }
+        flow?.job?.cancel()
+        ScannerState.setFlow(
+            rowId, status = status, running = false,
+            rowNo = flow?.rowNo ?: ScannerState.flow(rowId).rowNo
+        )
+    }
+
+    private fun afterStop() {
+        if (!ScannerState.scanning) {
             removeOverlay()
             releaseWakeLock()
         } else {
             updateOverlay()
             ensureForeground()
         }
-        AppLogger.log(status)
     }
 
     private fun stopScreenInternal() {
@@ -498,34 +583,16 @@ class ScannerService : Service() {
         screenThread = null
     }
 
-    private fun stopLiveInternal() {
-        runCatching { liveDecoder?.stop() }
-        liveDecoder = null
-    }
-
     private fun stopIfIdle() {
-        if (!ScannerState.scanning && !handlingQr.get()) {
+        if (!ScannerState.scanning && handlingFlows.isEmpty()) {
             removeOverlay()
             releaseWakeLock()
             stopSelf()
         }
     }
 
-    private fun clearDedup() {
-        synchronized(this) {
-            lastTicket = ""
-            lastTicketAt = 0
-        }
-    }
-
-    private fun updateState(
-        screen: Boolean = ScannerState.screenScanning,
-        live: Boolean = ScannerState.liveScanning,
-        status: String = ScannerState.status,
-        liveLabel: String = ScannerState.liveLabel
-    ) {
-        ScannerState.update(screen, live, status, liveLabel)
-        updateOverlay()
+    private fun clearDedup(flowId: String) {
+        lastTickets.remove(flowId)
     }
 
     private fun ensureForeground() {
@@ -567,16 +634,25 @@ class ScannerService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val title = when {
-            ScannerState.screenScanning && ScannerState.liveScanning -> "屏幕 + 直播监视中"
+            ScannerState.screenScanning && ScannerState.liveScanning ->
+                "屏幕 + 直播${ScannerState.runningLiveCount}行监视中"
             ScannerState.screenScanning -> "屏幕监视中"
-            ScannerState.liveScanning -> "直播监视中"
+            ScannerState.liveScanning -> "直播${ScannerState.runningLiveCount}行监视中"
             else -> "MHY 扫码器"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle(title)
-            .setContentText(ScannerState.status)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(ScannerState.status))
+            .setContentText(
+                listOf(ScannerState.status, ScannerState.liveLabel)
+                    .filter { it.isNotBlank() }.joinToString(" · ")
+            )
+            .setStyle(
+                NotificationCompat.BigTextStyle().bigText(
+                    listOf(ScannerState.status, ScannerState.liveLabel)
+                        .filter { it.isNotBlank() }.joinToString(" · ")
+                )
+            )
             .setContentIntent(openIntent)
             .setOngoing(ScannerState.scanning)
             .setOnlyAlertOnce(true)
@@ -702,8 +778,10 @@ class ScannerService : Service() {
             }
         }
         view.setOnLongClickListener {
-            stopScreen("已通过悬浮窗停止全部监视")
-            stopLive("已通过悬浮窗停止全部监视")
+            AppLogger.log("通过悬浮窗长按停止全部监视")
+            stopScreen(notifyDetail = false)
+            stopAllLive()
+            ScannerState.notify("已停止全部监视", "info")
             stopSelf()
             true
         }
@@ -719,9 +797,10 @@ class ScannerService : Service() {
     }
 
     private fun overlayText(): String = overlayOverrideText ?: when {
-        ScannerState.screenScanning && ScannerState.liveScanning -> "● 屏幕+直播"
+        ScannerState.screenScanning && ScannerState.liveScanning ->
+            "● 屏幕+直播${ScannerState.runningLiveCount}行"
         ScannerState.screenScanning -> "● 屏幕监视"
-        ScannerState.liveScanning -> "● 直播监视"
+        ScannerState.liveScanning -> "● 直播${ScannerState.runningLiveCount}行"
         else -> "MHY 扫码器"
     }
 
@@ -803,17 +882,38 @@ class ScannerService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_LIVE_INPUT = "live_input"
         const val EXTRA_PLATFORM = "platform"
+        const val EXTRA_ROW_ID = "row_id"
+        const val EXTRA_ROW_NO = "row_no"
+        const val EXTRA_ACCOUNT_KEY = "account_key"
         private const val CHANNEL_ID = "scanner_service"
         private const val RESULT_CHANNEL_ID = "scanner_result"
         private const val NOTIFICATION_ID = 1001
 
-        fun startLive(context: Context, input: String, platform: String? = null) {
+        fun startLive(
+            context: Context,
+            rowId: String,
+            rowNo: Int,
+            accountKey: String,
+            input: String,
+            platform: String? = null
+        ) {
             val intent = Intent(context, ScannerService::class.java).apply {
                 action = ACTION_START_LIVE
+                putExtra(EXTRA_ROW_ID, rowId)
+                putExtra(EXTRA_ROW_NO, rowNo)
+                putExtra(EXTRA_ACCOUNT_KEY, accountKey)
                 putExtra(EXTRA_LIVE_INPUT, input)
                 putExtra(EXTRA_PLATFORM, platform)
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stopLive(context: Context, rowId: String) {
+            val intent = Intent(context, ScannerService::class.java).apply {
+                action = ACTION_STOP_LIVE
+                putExtra(EXTRA_ROW_ID, rowId)
+            }
+            runCatching { context.startService(intent) }
         }
 
         fun stop(context: Context, action: String) {
