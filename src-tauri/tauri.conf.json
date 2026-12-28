@@ -11,7 +11,8 @@
         "title": "MHY扫码器",
         "width": 880,
         "minWidth": 620,
-        "minHeight": 500
+        "minHeight": 500,
+        "visible": false
       }
     ]
   },

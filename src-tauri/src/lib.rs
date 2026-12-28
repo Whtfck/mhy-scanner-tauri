@@ -656,6 +656,10 @@ fn save_window_state(pos: Option<tauri::PhysicalPosition<i32>>, size: Option<tau
         return;
     }
     if let Some(p) = pos {
+        // Windows 最小化时窗口被移到 (-32000,-32000)，绝不能保存
+        if p.x <= -10000 || p.y <= -10000 {
+            return;
+        }
         cfg.window_x = p.x;
         cfg.window_y = p.y;
     }
@@ -675,24 +679,41 @@ pub fn run() {
             use tauri::Manager;
             let cfg = config::load();
             log::set_enabled(cfg.log_enabled);
-            if cfg.remember_window && cfg.window_width >= 200 && cfg.window_height >= 200 {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_size(tauri::PhysicalSize::new(cfg.window_width, cfg.window_height));
-                    let _ = win.set_position(tauri::PhysicalPosition::new(cfg.window_x, cfg.window_y));
-                    log::log(&format!(
-                        "恢复窗口位置 x={} y={} {}x{}",
-                        cfg.window_x, cfg.window_y, cfg.window_width, cfg.window_height
-                    ));
+            if let Some(win) = app.get_webview_window("main") {
+                if cfg.remember_window && cfg.window_width >= 200 && cfg.window_height >= 200
+                    && cfg.window_x > -10000 && cfg.window_y > -10000
+                {
+                    // 校验保存的矩形与任一显示器相交，否则放弃恢复（防屏幕外/已拔显示器）
+                    let (x, y) = (cfg.window_x, cfg.window_y);
+                    let (w, h) = (cfg.window_width as i32, cfg.window_height as i32);
+                    let on_screen = win.available_monitors().map(|mons| {
+                        mons.iter().any(|m| {
+                            let mp = m.position();
+                            let ms = m.size();
+                            x < mp.x + ms.width as i32 && x + w > mp.x
+                                && y < mp.y + ms.height as i32 && y + h > mp.y
+                        })
+                    }).unwrap_or(false);
+                    if on_screen {
+                        let _ = win.set_size(tauri::PhysicalSize::new(cfg.window_width, cfg.window_height));
+                        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+                        log::log(&format!("恢复窗口位置 x={x} y={y} {w}x{h}"));
+                    } else {
+                        log::log(&format!("保存的窗口位置在屏幕外 x={x} y={y}，使用默认位置"));
+                        let _ = win.center();
+                    }
                 }
-            }
-            if cfg.pin_top {
-                if let Some(win) = app.get_webview_window("main") {
+                if cfg.pin_top {
                     let _ = win.set_always_on_top(true);
                 }
+                // 窗口初始隐藏，恢复完成后再显示，避免默认大小闪现后跳变
+                let _ = win.show();
+                let _ = win.set_focus();
             }
             Ok(())
         })
-        .on_window_event(|_win, event| match event {
+        .on_window_event(|win, event| match event {
+            _ if win.is_minimized().unwrap_or(false) => {}
             tauri::WindowEvent::Moved(pos) => save_window_state(Some(*pos), None),
             tauri::WindowEvent::Resized(size) => save_window_state(None, Some(*size)),
             _ => {}
