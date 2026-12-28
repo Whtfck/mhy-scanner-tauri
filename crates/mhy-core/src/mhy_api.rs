@@ -22,6 +22,20 @@ impl MhyApi {
         }
     }
 
+    /// 预热到占用/确认两个域名的连接（DNS+TCP+TLS），
+    /// 识别瞬间占用请求直接复用现成连接，省掉冷连接握手。
+    /// 结果不关心，失败静默（真请求时会再建）。
+    pub async fn prewarm(&self) {
+        for host in ["https://api-sdk.mihoyo.com/", "https://passport-api.mihoyo.com/"] {
+            let started = std::time::Instant::now();
+            let _ = self.client.get(host).send().await;
+            crate::log::log(&format!(
+                "连接预热 {host} 耗时={}ms",
+                started.elapsed().as_millis()
+            ));
+        }
+    }
+
     pub async fn check_stoken_valid(&self, stoken: &str, mid: &str, uid: &str) -> bool {
         let resp = self
             .client

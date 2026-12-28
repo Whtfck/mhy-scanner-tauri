@@ -46,6 +46,7 @@ class AccountStore(context: Context) {
                 .getOrDefault(AppSettings())
         }
         set(value) {
+            AppLogger.enabled = value.logEnabled
             prefs.edit().putString(KEY_SETTINGS, encrypt(value.toJson().toString())).apply()
         }
 
@@ -79,6 +80,21 @@ class AccountStore(context: Context) {
     fun delete(account: Account) {
         accounts = accounts.filterNot { it.key == account.key }
         if (selectedKey == account.key) selectedKey = accounts.firstOrNull()?.key
+        val current = settings
+        current.defaultAccounts.entries.removeAll { it.value == account.key }
+        current.liveRows.forEach { if (it.accountKey == account.key) it.accountKey = "" }
+        if (current.screenAccountKey == account.key) current.screenAccountKey = ""
+        settings = current
+    }
+
+    /** 清理指向不存在账号的默认/直播行/屏幕选择（导入后调用） */
+    fun pruneSettings() {
+        val keys = accounts.map { it.key }.toSet()
+        val current = settings
+        current.defaultAccounts.entries.removeAll { it.value !in keys }
+        current.liveRows.forEach { if (it.accountKey !in keys) it.accountKey = "" }
+        if (current.screenAccountKey !in keys) current.screenAccountKey = ""
+        settings = current
     }
 
     fun importPayload(
@@ -100,7 +116,20 @@ class AccountStore(context: Context) {
             }
         }
         accounts = current
-        if (importSettings) settings = payload.settings
+        if (importSettings) {
+            // 旧备份无默认账号/直播行字段时保留本机现有值，不被空值冲掉
+            val local = settings
+            val incoming = payload.settings
+            if (incoming.defaultAccounts.isEmpty()) {
+                incoming.defaultAccounts = local.defaultAccounts
+            }
+            if (incoming.liveRows.isEmpty()) incoming.liveRows = local.liveRows
+            if (incoming.screenAccountKey.isBlank()) {
+                incoming.screenAccountKey = local.screenAccountKey
+            }
+            settings = incoming
+        }
+        pruneSettings()
         val selected = current.firstOrNull {
             it.type == payload.selectedType && it.uid == payload.selectedUid
         }

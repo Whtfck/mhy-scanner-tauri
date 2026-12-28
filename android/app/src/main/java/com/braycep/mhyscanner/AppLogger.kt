@@ -11,6 +11,7 @@ object AppLogger {
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
     private val recent = ArrayDeque<String>()
     @Volatile private var logFile: File? = null
+    @Volatile var enabled: Boolean = true
 
     fun init(context: Context) {
         if (logFile == null) {
@@ -20,6 +21,7 @@ object AppLogger {
 
     @Synchronized
     fun log(message: String) {
+        if (!enabled) return
         val time = SimpleDateFormat("HH:mm:ss.SSS", Locale.CHINA).format(Date())
         val line = "[$time] $message"
         recent.addLast(line)
@@ -37,6 +39,15 @@ object AppLogger {
     }
 
     fun recentText(): String = synchronized(this) { recent.joinToString("\n") }
+
+    fun file(): File? = logFile
+
+    @Synchronized
+    fun clear() {
+        recent.clear()
+        runCatching { logFile?.writeText("") }
+        listeners.forEach { runCatching { it("") } }
+    }
 
     fun addListener(listener: (String) -> Unit) {
         listeners += listener

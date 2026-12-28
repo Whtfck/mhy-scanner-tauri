@@ -29,11 +29,18 @@ class CapturePermissionActivity : ComponentActivity() {
                 action = ScannerService.ACTION_START_SCREEN
                 putExtra(ScannerService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScannerService.EXTRA_RESULT_DATA, result.data)
+                putExtra(
+                    ScannerService.EXTRA_ACCOUNT_KEY,
+                    this@CapturePermissionActivity.intent
+                        .getStringExtra(ScannerService.EXTRA_ACCOUNT_KEY).orEmpty()
+                )
             }
             ContextCompat.startForegroundService(this, intent)
             AppLogger.log("用户已授权屏幕采集")
         } else {
-            AppLogger.log("用户取消屏幕采集授权")
+            AppLogger.log("屏幕 用户取消采集授权")
+            ScannerState.setFlow(ScannerState.SCREEN, status = "未开始", running = false)
+            ScannerState.notify("已取消屏幕采集授权", "warning")
             toast("已取消屏幕采集授权")
         }
         finish()
@@ -79,6 +86,10 @@ class ConfirmActivity : ComponentActivity() {
         val ticket = source.getStringExtra(EXTRA_TICKET).orEmpty()
         val rawText = source.getStringExtra(EXTRA_RAW_TEXT).orEmpty()
         val smsMode = source.getBooleanExtra(EXTRA_SMS_MODE, false)
+        val flowId = source.getStringExtra(EXTRA_FLOW_ID) ?: ScannerState.SCREEN
+        val rowNo = source.getIntExtra(EXTRA_ROW_NO, 0)
+        val flowLabel = if (flowId == ScannerState.SCREEN) "屏幕扫码" else "第${rowNo}行"
+        val logPrefix = if (flowId == ScannerState.SCREEN) "屏幕" else "直播行$rowNo"
         if (account == null || ticket.isBlank()) {
             toast("确认信息已失效，请重新监视")
             finish()
@@ -130,12 +141,18 @@ class ConfirmActivity : ComponentActivity() {
                     )
                     when {
                         result.success -> {
-                            toast("$gameName 扫码成功")
-                            ScannerState.update(newStatus = "$gameName 扫码成功")
+                            ScannerState.setFlow(flowId, status = "登录成功", running = false, rowNo = rowNo)
+                            AppLogger.log("$logPrefix 登录成功 game=$gameName account=${account.name}")
+                            ScannerState.notify(
+                                "登录成功（$flowLabel）：$gameName ${account.name}", "success"
+                            )
+                            toast("登录成功（$flowLabel）：$gameName ${account.name}")
                             finish()
                         }
                         result.needSms && !smsMode -> {
                             runCatching { api.kuroSendScanSms(account) }
+                            ScannerState.setFlow(flowId, status = "需验证码", running = false, rowNo = rowNo)
+                            ScannerState.notify("${flowLabel}需要短信验证码，已发送", "warning")
                             val next = Intent(this@ConfirmActivity, ConfirmActivity::class.java).apply {
                                 putExtras(source)
                                 putExtra(EXTRA_SMS_MODE, true)
@@ -143,17 +160,28 @@ class ConfirmActivity : ComponentActivity() {
                             startActivity(next)
                             finish()
                         }
-                        else -> status.text = "确认失败：${result.message}"
+                        else -> {
+                            ScannerState.setFlow(flowId, status = "扫码失败", running = false, rowNo = rowNo)
+                            ScannerState.notify(
+                                "${flowLabel}扫码失败：${result.message}", "error"
+                            )
+                            AppLogger.log("$logPrefix 确认失败：${result.message}")
+                            status.text = "确认失败：${result.message}"
+                        }
                     }
                 } catch (e: Exception) {
+                    ScannerState.setFlow(flowId, status = "扫码失败", running = false, rowNo = rowNo)
+                    ScannerState.notify("${flowLabel}扫码失败：${e.message}", "error")
                     status.text = "确认异常：${e.message}"
-                    AppLogger.log("确认页异常：${e.message}")
+                    AppLogger.log("$logPrefix 确认异常：${e.message}")
                 }
             }
         })
         card.addSpace(this, 10)
         card.addView(Ui.button(this, "取消") {
-            ScannerState.update(newStatus = "已取消确认登录")
+            ScannerState.setFlow(flowId, status = "未开始", running = false, rowNo = rowNo)
+            AppLogger.log("$logPrefix 用户取消确认登录")
+            ScannerState.notify("${flowLabel}已取消确认登录", "info")
             finish()
         })
         val dialog = AlertDialog.Builder(this)
@@ -178,6 +206,8 @@ class ConfirmActivity : ComponentActivity() {
         const val EXTRA_TICKET = "ticket"
         const val EXTRA_RAW_TEXT = "raw_text"
         const val EXTRA_SMS_MODE = "sms_mode"
+        const val EXTRA_FLOW_ID = "flow_id"
+        const val EXTRA_ROW_NO = "row_no"
     }
 }
 
@@ -200,9 +230,10 @@ class OverlayMenuActivity : ComponentActivity() {
             })
             card.addSpace(this, 10)
         }
-        if (ScannerState.liveScanning) {
-            card.addView(Ui.button(this, "停止直播监视") {
-                ScannerService.stop(this, ScannerService.ACTION_STOP_LIVE)
+        // 每条直播行单独停止
+        ScannerState.runningLiveFlows().forEach { (rowId, no) ->
+            card.addView(Ui.button(this, "停止直播行$no") {
+                ScannerService.stopLive(this, rowId)
                 finish()
             })
             card.addSpace(this, 10)

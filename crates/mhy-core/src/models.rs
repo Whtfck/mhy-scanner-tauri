@@ -78,7 +78,43 @@ pub struct AppConfig {
     /// 直播识别抽帧帧率（fps，1~30），越高采样等待越短、CPU 占用越高
     #[serde(default = "default_live_scan_fps")]
     pub live_scan_fps: u64,
+    /// 每游戏默认账号：游戏名 -> "type|uid"，每游戏至多一个
+    #[serde(default)]
+    pub default_accounts: std::collections::HashMap<String, String>,
+    /// 日志开关（默认开，记录每个事件）
+    #[serde(default = "default_true")]
+    pub log_enabled: bool,
+    /// 主题：system/dark/light
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    /// 窗口置顶
+    #[serde(default)]
+    pub pin_top: bool,
+    /// 直播识别行（地址 + 账号 type|uid），重启恢复
+    #[serde(default)]
+    pub live_rows: Vec<LiveRowCfg>,
+    /// 记住窗口大小和位置（默认开）
+    #[serde(default = "default_true")]
+    pub remember_window: bool,
+    #[serde(default)]
+    pub window_x: i32,
+    #[serde(default)]
+    pub window_y: i32,
+    #[serde(default)]
+    pub window_width: u32,
+    #[serde(default)]
+    pub window_height: u32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveRowCfg {
+    pub url: String,
+    #[serde(default)]
+    pub account_key: String,
+}
+
+fn default_true() -> bool { true }
+fn default_theme_mode() -> String { "system".into() }
 
 fn default_screen_scan_interval_ms() -> u64 {
     200
@@ -102,6 +138,16 @@ impl Default for AppConfig {
             douyin_cookie: String::new(),
             screen_scan_interval_ms: default_screen_scan_interval_ms(),
             live_scan_fps: default_live_scan_fps(),
+            default_accounts: Default::default(),
+            log_enabled: true,
+            theme_mode: default_theme_mode(),
+            pin_top: false,
+            live_rows: Vec::new(),
+            remember_window: true,
+            window_x: 0,
+            window_y: 0,
+            window_width: 0,
+            window_height: 0,
         }
     }
 }
